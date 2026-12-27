@@ -17,6 +17,9 @@ pub struct StreamLinkQuery {
     /// Serve a torrent's Matroska file as its lean view
     /// ([`crate::mkv_lean`]); set by the transcoder on its own input.
     pub lean: Option<bool>,
+    /// Keep the bytes read from an HTTP release for the player that follows
+    /// ([`crate::file_opening`]); set on ffprobe's input.
+    pub keep: Option<bool>,
 }
 
 /// Proxy any stream stored in `db::Media.stream_info` to the caller.
@@ -98,6 +101,26 @@ pub async fn stream_proxy(
 
     if q.lean == Some(true) && matches!(descriptor, StreamDescriptor::Torrent { .. }) {
         return serve_lean(&state, id, descriptor, &headers).await;
+    }
+
+    if q.keep == Some(true)
+        && let StreamDescriptor::Http {
+            url,
+            request_headers,
+            ..
+        } = &descriptor
+        && request_headers.is_empty()
+    {
+        let url = url.clone();
+        let response = descriptor
+            .into_source()
+            .serve(&state, &headers)
+            .await?;
+        return Ok(crate::file_opening::keep(&url, response));
+    }
+
+    if let Some(url) = descriptor.as_http_url() {
+        crate::file_opening::player_opens(url);
     }
 
     descriptor
@@ -447,6 +470,109 @@ mod tests {
                 .as_ref(),
             b"release"
         );
+    }
+
+    #[tokio::test]
+    async fn what_a_probe_reads_is_kept_for_the_player() {
+        let (server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let host = httpmock::MockServer::start_async().await;
+        let file = host.mock(|when, then| {
+            when.path("/file");
+            then.status(206)
+                .header("Content-Range", "bytes 0-7/5000")
+                .body("abcdefgh");
+        });
+        let mut source = insert_test_source(ctx).await;
+        source
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .descriptor = StreamDescriptor::http(host.url("/file"));
+        source
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let id = source.id;
+        let link = format!("/stream/{id}?token={}", stream_link_token(id));
+        for (url, hits) in [
+            (link.clone(), 1),
+            (format!("{link}&keep=true"), 2),
+            (link, 2),
+        ] {
+            let read = server
+                .get(&url)
+                .add_header("range", "bytes=0-7")
+                .await;
+            assert_eq!(read.status_code(), 206);
+            assert_eq!(
+                read.as_bytes()
+                    .as_ref(),
+                b"abcdefgh"
+            );
+            file.assert_hits(hits);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_player_ends_reading_the_opening_ahead_of_it() {
+        let (server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let host = httpmock::MockServer::start_async().await;
+        host.mock(|when, then| {
+            when.path("/film")
+                .header("range", "bytes=0-7");
+            then.status(206)
+                .header("Content-Range", "bytes 0-7/500000")
+                .body("abcdefgh");
+        });
+        let slow = host.mock(|when, then| {
+            when.path("/film")
+                .header("range", "bytes=-65536");
+            then.status(206)
+                .header("Content-Range", "bytes 434464-499999/500000")
+                .body(vec![0; 65536])
+                .delay(std::time::Duration::from_secs(20));
+        });
+        let mut source = insert_test_source(ctx).await;
+        source
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .descriptor = StreamDescriptor::http(host.url("/film"));
+        source
+            .save(&ctx.db)
+            .await
+            .unwrap();
+        let id = source.id;
+        let link = format!("/stream/{id}?token={}", stream_link_token(id));
+        let read = async |link: &str| {
+            server
+                .get(link)
+                .add_header("range", "bytes=0-7")
+                .await
+        };
+        // With the start stored, only the slow end is left to read.
+        read(&format!("{link}&keep=true")).await;
+        let mut fill =
+            tokio::spawn(async move { crate::file_opening::fill(&source, 1).await });
+        let limit = std::time::Duration::from_secs(1);
+        assert!(
+            tokio::time::timeout(limit, &mut fill)
+                .await
+                .is_err()
+        );
+        assert_eq!(slow.hits(), 1);
+        assert_eq!(
+            read(&link)
+                .await
+                .status_code(),
+            206
+        );
+        tokio::time::timeout(limit, fill)
+            .await
+            .expect("still reading beside the player")
+            .unwrap();
     }
 
     #[test]

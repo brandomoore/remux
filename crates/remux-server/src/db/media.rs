@@ -3250,6 +3250,26 @@ impl Media {
         Ok(())
     }
 
+    /// Gives `parent`'s releases without a probe the completed one of another
+    /// row for the same link. A provider that changes how it describes a file
+    /// gets a new row for it, which would otherwise be probed again.
+    pub(crate) async fn share_probe_data(db: &SqlitePool, parent: &Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE media SET probe_data = known.probe_data FROM media AS known \
+             WHERE media.parent_id = ?1 AND media.kind = 'stream' \
+             AND media.probe_data IS NULL \
+             AND known.parent_id = ?1 AND known.kind = 'stream' \
+             AND json_extract(known.probe_data, '$.Remux.Source') \
+                 IN ('ffprobe', 'remux_db') \
+             AND json_extract(known.stream_info, '$.descriptor.Http') \
+                 = json_extract(media.stream_info, '$.descriptor.Http')",
+        )
+        .bind(parent)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
     /// A real probe may have completed after this listing loaded its sources.
     /// Never let a delayed estimate overwrite it, even on probe fallback.
     pub(crate) async fn save_filename_guesses(

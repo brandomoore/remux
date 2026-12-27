@@ -4830,6 +4830,7 @@ impl AddonService {
 
         if !sources.is_empty() {
             db::Media::upsert(&ctx.db, &sources).await?;
+            db::Media::share_probe_data(&ctx.db, &media.id).await?;
         }
         // Stamp every addon that answered, including those that returned
         // nothing: their older rows stop being served, and they are asked
@@ -7974,6 +7975,8 @@ mod tests {
         /// [`StreamAddon::max_concurrent_streams`]; 0: none.
         max_streams: std::sync::atomic::AtomicUsize,
         gate: tokio::sync::Semaphore,
+        /// How many of the leading streams a service already holds.
+        held: std::sync::atomic::AtomicUsize,
     }
 
     impl FixedStream {
@@ -8007,6 +8010,9 @@ mod tests {
             use std::sync::atomic::Ordering::SeqCst;
             self.calls
                 .fetch_add(1, SeqCst);
+            let held = self
+                .held
+                .load(SeqCst);
             match self
                 .mode
                 .load(SeqCst)
@@ -8020,6 +8026,7 @@ mod tests {
                     }
                     Ok(vec![crate::stream::StreamInfo {
                         descriptor: crate::stream::StreamDescriptor::http(self.url),
+                        service_cached: (held > 0).then_some(true),
                         ..Default::default()
                     }])
                 }
@@ -8030,8 +8037,10 @@ mod tests {
                     format!("{}.copy", self.url),
                 ]
                 .into_iter()
-                .map(|url| crate::stream::StreamInfo {
+                .enumerate()
+                .map(|(index, url)| crate::stream::StreamInfo {
                     descriptor: crate::stream::StreamDescriptor::http(url),
+                    service_cached: (index < held).then_some(true),
                     ..Default::default()
                 })
                 .collect()),
@@ -8094,6 +8103,7 @@ mod tests {
                 calls: Default::default(),
                 max_streams: Default::default(),
                 gate: tokio::sync::Semaphore::new(0),
+                held: Default::default(),
             });
             runtimes.push(AddonRuntime {
                 row,
@@ -8152,6 +8162,67 @@ mod tests {
         assert_eq!(
             urls_for(ctx, movie, user).await,
             ["http://iptv/movie/7.mkv", "http://iptv/movie/7.mkv.copy"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relabelled_release_keeps_its_completed_probe() {
+        use crate::api::{MediaSourceInfo, MediaSourceRemuxInfo, ProbeOrigin};
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://relabelled.invalid/a"]).await;
+        let user = user_with_addons(ctx, "relabelled", &ids).await;
+        // Lists `/a` and `/a.copy`.
+        stubs[0].set_mode(3);
+        for (path, origin) in [
+            ("a", ProbeOrigin::Ffprobe),
+            ("a.copy", ProbeOrigin::FilenameGuess),
+        ] {
+            let mut earlier = db::Media {
+                title: "Coco".into(),
+                kind: db::MediaKind::Stream,
+                parent_id: Some(movie),
+                stream_info: Some(crate::stream::StreamInfo {
+                    descriptor: crate::stream::StreamDescriptor::http(format!(
+                        "http://relabelled.invalid/{path}"
+                    )),
+                    binge_group: Some("an earlier label".into()),
+                    ..Default::default()
+                }),
+                probe_data: Some(MediaSourceInfo {
+                    size: Some(5000),
+                    remux: Some(MediaSourceRemuxInfo {
+                        source: Some(origin),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            earlier
+                .save(&ctx.db)
+                .await
+                .unwrap();
+        }
+        urls_for(ctx, movie, user).await;
+        let probed: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT json_extract(stream_info, '$.descriptor.Http.url'), probe_data IS NOT NULL \
+             FROM media WHERE parent_id = ? AND json_extract(stream_info, '$.binge_group') IS NULL \
+             ORDER BY 1",
+        )
+        .bind(movie)
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            probed,
+            [
+                ("http://relabelled.invalid/a".into(), true),
+                ("http://relabelled.invalid/a.copy".into(), false)
+            ]
         );
     }
 
@@ -8348,20 +8419,103 @@ mod tests {
     }
 
     async fn wait_for_preloads(ctx: &AppContext) {
-        let _idle = tokio::time::timeout(
-            Duration::from_secs(3),
-            ctx.source_preloads
-                .acquire_many(2),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        // In this order: a preload takes its open before leaving the first.
+        for (slots, count) in [(&ctx.source_preloads, 2), (&ctx.source_opens, 4)] {
+            let _idle = tokio::time::timeout(
+                Duration::from_secs(10),
+                slots.acquire_many(count),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+    }
+
+    /// Opens the detail page of a movie whose only addon lists `/a` and, in
+    /// mode 3, `/a.copy`. Returns how often each was requested.
+    async fn opened_by_detail(mode: u8, held: usize, move_on: bool) -> (usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (server, guard, auth) = preload_server().await;
+        let ctx = &guard.0;
+        let host = httpmock::MockServer::start_async().await;
+        let [first, copy] = ["/a", "/a.copy"].map(|path| {
+            host.mock(|when, then| {
+                when.path(path);
+                then.status(404);
+            })
+        });
+        let url: &'static str = Box::leak(
+            host.url("/a")
+                .into_boxed_str(),
+        );
+        let (_, stubs, movie) = stream_fixture(ctx, &[url]).await;
+        let other = crate::integration_test::seed_movie(ctx)
+            .await
+            .id;
+        stubs[0].set_mode(mode);
+        stubs[0]
+            .held
+            .store(held, SeqCst);
+        let open = async |id: Uuid| {
+            server
+                .get(&format!(
+                    "/users/me/items?Ids={id}&Limit=1&Fields=Path,MediaSourceCount"
+                ))
+                .add_header("authorization", &auth)
+                .await
+                .assert_status_ok();
+        };
+        open(movie).await;
+        if move_on {
+            open(other).await;
+        }
+        stubs[0]
+            .gate
+            .add_permits(2);
+        wait_for_preloads(ctx).await;
+        assert!(stubs[0].calls() > 0);
+        assert!(
+            ctx.sessions
+                .get_all()
+                .is_empty()
+        );
+        (first.hits(), copy.hits())
+    }
+
+    #[tokio::test]
+    async fn a_preload_opens_only_releases_a_service_already_holds() {
+        assert_eq!(opened_by_detail(0, 0, false).await, (0, 0));
+        assert!(
+            opened_by_detail(0, 1, false)
+                .await
+                .0
+                > 0
+        );
+        // The held one is dead; its fallback isn't held.
+        let (first, copy) = opened_by_detail(3, 1, false).await;
+        assert!(first > 0);
+        assert_eq!(copy, 0);
+    }
+
+    #[tokio::test]
+    async fn a_preload_does_not_open_a_title_the_viewer_left() {
+        // Both titles share the addon, so only one of them is opened.
+        let stayed = opened_by_detail(6, 1, false)
+            .await
+            .0;
+        assert!(stayed > 0);
+        assert_eq!(
+            opened_by_detail(6, 1, true)
+                .await
+                .0,
+            stayed
+        );
     }
 
     #[tokio::test]
     async fn source_preload_skips_busy_servers_and_rechecks_access() {
         use crate::{
-            api::playback::preload_first_source_list,
+            api::playback::{PreloadView, preload_first_source_list},
             integration_test::authenticated_server,
         };
         let (_server, guard, token) = authenticated_server().await;
@@ -8385,18 +8539,32 @@ mod tests {
             type_: api::MediaType::Movie,
             ..Default::default()
         }];
-        preload_first_source_list(&ctx, &user, &device, 0, &items);
+        preload_first_source_list(&ctx, PreloadView::Detail, &user, &device, 0, &items);
         ctx.config
             .disable_source_preload = false;
-        preload_first_source_list(&ctx, &user, &db::auth::Device::default(), 0, &items);
+        preload_first_source_list(
+            &ctx,
+            PreloadView::Detail,
+            &user,
+            &db::auth::Device::default(),
+            0,
+            &items,
+        );
         let mut container = items.clone();
         container[0].type_ = api::MediaType::Series;
-        preload_first_source_list(&ctx, &user, &device, 0, &container);
+        preload_first_source_list(
+            &ctx,
+            PreloadView::Detail,
+            &user,
+            &device,
+            0,
+            &container,
+        );
         let busy = ctx
             .source_preloads
             .try_acquire_many(2)
             .unwrap();
-        preload_first_source_list(&ctx, &user, &device, 0, &items);
+        preload_first_source_list(&ctx, PreloadView::Detail, &user, &device, 0, &items);
         drop(busy);
         assert_eq!(stubs[0].calls(), 0);
 
@@ -8421,7 +8589,14 @@ mod tests {
             user.save(&ctx.db)
                 .await
                 .unwrap();
-            preload_first_source_list(&ctx, &snapshot, &device, 0, &items);
+            preload_first_source_list(
+                &ctx,
+                PreloadView::Detail,
+                &snapshot,
+                &device,
+                0,
+                &items,
+            );
             wait_for_preloads(&ctx).await;
             assert_eq!(
                 stubs[0].calls(),

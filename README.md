@@ -81,9 +81,17 @@ services:
 
 Opening the first page of Continue Watching or Next Up can contact the signed-in user's configured providers for the first movie or episode before Play. The same applies to a single-title detail request (`Ids` with one ID, `Limit=1`) asking for `Path` and `MediaSourceCount` without `MediaSources` or `MediaStreams`. The detail response does not wait for the lookup.
 
-Preloading uses normal source freshness rules and does not start playback or probe files. The server runs at most two of these lookups at once, skips repeats for 30 seconds per user and title, and gives up after 45 seconds. Pressing Play during a lookup waits for that one instead of starting another. Set `DISABLE_SOURCE_PRELOAD=true` to turn it off.
+Preloading uses normal source freshness rules and does not start playback. The server runs at most two of these lookups at once, skips repeats for 30 seconds per user and title, and gives up after 45 seconds. Pressing Play during a lookup waits for that one instead of starting another.
 
-For movies and episodes, Play can reuse a successful HTTP range check or video probe from the version list for up to 10 seconds for the same user, release and URL. The range check and video proxy share a connection pool so playback can reuse open connections. Each video request still follows redirects and fetches fresh bytes. This does not cache playback decisions or video data. Live TV, downloads and sources requiring custom request headers still check independently.
+When the lookup finishes and the title is still the one that viewer last opened, the server also opens the release Play would choose, but only if it is a local file or the provider reports it as already available. It checks the link, probes the file and reads its header and index, for at most 30 seconds, and doesn't repeat this for 5 minutes. Reading the header and index ahead stops as soon as a player asks for the file, so the two don't compete for the provider's bandwidth. This can count toward a provider's request limit or add the release to the account behind it, and usually downloads up to about 20 MB. Set `DISABLE_SOURCE_PRELOAD=true` to turn off both the lookup and this step.
+
+For movies and episodes, the server remembers three things about a link that needs no custom request headers:
+
+- A successful range check or video probe from the version list, for 10 seconds, for the same user, release and URL.
+- The address a link redirects to, for 5 minutes. If that address stops serving the same file, the original link is used.
+- The header and index read while probing a file, in memory, for 10 minutes after they were last used. This is at most 32 MB per file and 96 MB in total.
+
+Everything else in the video is fetched as it is played, and playback decisions are not cached. Live TV and downloads still check their links independently.
 
 ### Low-memory servers
 

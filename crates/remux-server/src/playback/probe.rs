@@ -716,11 +716,31 @@ pub(crate) fn redact_urls_in(text: &str) -> String {
 }
 
 thread_local! {
-    /// Set by a hedged probe on the blocking thread it runs on: once raised,
-    /// the ffprobe of a probe that lost the race is killed instead of reading
-    /// the losing torrent until its deadline.
+    /// Set by [`cancelled_by`] on the blocking thread a probe runs on: once
+    /// raised, the ffprobe of a probe that lost a race, or that a player
+    /// overtook, is killed instead of reading on until its deadline.
     static PROBE_CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `probe` on this blocking thread, killing its ffprobe once `cancel` is
+/// raised.
+pub(crate) fn cancelled_by<T>(
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    probe: impl FnOnce() -> T,
+) -> T {
+    /// Clears the flag however the probe ends, a panic included: blocking
+    /// threads are reused, and a flag left behind would kill an unrelated
+    /// ffprobe.
+    struct ClearCancel;
+    impl Drop for ClearCancel {
+        fn drop(&mut self) {
+            PROBE_CANCEL.with(|c| *c.borrow_mut() = None);
+        }
+    }
+    PROBE_CANCEL.with(|c| *c.borrow_mut() = Some(cancel));
+    let _clear = ClearCancel;
+    probe()
 }
 
 fn probe_cancelled() -> bool {
@@ -1591,6 +1611,23 @@ pub(crate) async fn probe_stream(
             debug!(id = %stream.id, "probe cache stale, filename-guess only or of another file, re-probing");
         }
     }
+    // ffprobe reads these through this server, which keeps what it reads.
+    let inputs: std::collections::HashMap<String, String> = std::iter::once(stream)
+        .chain(probe_pool)
+        .filter(|_| vod_viewer.is_some())
+        .filter_map(|release| {
+            let url = release
+                .stream_info
+                .as_ref()?
+                .descriptor
+                .as_http_url()?;
+            Some((
+                url.to_string(),
+                crate::file_opening::probe_input(release.id, port),
+            ))
+        })
+        .collect();
+    let inputs = std::sync::Arc::new(inputs);
     let result = probe_with_fallback_options(
         stream.clone(),
         url_opt,
@@ -1604,11 +1641,18 @@ pub(crate) async fn probe_stream(
         port,
         db,
         move |url, headers| {
-            probe_media_with(
-                &url,
-                headers.as_deref(),
-                Some(std::time::Duration::from_secs(timeout_secs)),
-            )
+            let timeout = std::time::Duration::from_secs(timeout_secs);
+            match inputs
+                .get(&url)
+                .filter(|_| headers.is_none())
+            {
+                Some(input) => {
+                    crate::file_opening::probe(&url, input, timeout, |url, left| {
+                        probe_media_with(url, None, Some(left))
+                    })
+                }
+                None => probe_media_with(&url, headers.as_deref(), Some(timeout)),
+            }
         },
     )
     .await;
@@ -2028,18 +2072,7 @@ where
                 let result = tokio::time::timeout(
                     std::time::Duration::from_secs(timeout_secs),
                     tokio::task::spawn_blocking(move || {
-                        /// Clears the flag however the probe ends, a panic
-                        /// included: blocking threads are reused, and a flag
-                        /// left behind would kill an unrelated ffprobe.
-                        struct ClearCancel;
-                        impl Drop for ClearCancel {
-                            fn drop(&mut self) {
-                                PROBE_CANCEL.with(|c| *c.borrow_mut() = None);
-                            }
-                        }
-                        PROBE_CANCEL.with(|c| *c.borrow_mut() = Some(cancel));
-                        let _clear = ClearCancel;
-                        f(url2, headers)
+                        cancelled_by(cancel, || f(url2, headers))
                     }),
                 )
                 .await;

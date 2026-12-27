@@ -23,6 +23,7 @@ mod conversions;
 pub mod device_profile;
 mod downloaded_subtitles;
 mod errors;
+mod file_opening;
 mod keyed_lock;
 mod local_meta;
 pub mod sdks {
@@ -48,6 +49,7 @@ pub mod logging;
 mod mkv_lean;
 pub mod playback;
 pub mod playback_session;
+mod resolved_link;
 pub mod services;
 pub mod signals;
 pub mod store_keys;
@@ -365,6 +367,7 @@ pub async fn init_app(
         db: conn.clone(),
         store: Store::new_weighted(128 * 1024 * 1024),
         source_preloads: Arc::new(tokio::sync::Semaphore::new(2)),
+        source_opens: Arc::new(tokio::sync::Semaphore::new(4)),
         sessions: playback_session::PlaybackSessionManager::new(transcode_sessions_dir),
         torrent: Arc::new(tokio::sync::RwLock::new(torrent_mgr.map(Arc::new))),
         ws_tx,
@@ -501,6 +504,9 @@ pub struct AppContext {
     pub db: sqlx::SqlitePool,
     pub store: Store,
     pub(crate) source_preloads: Arc<tokio::sync::Semaphore>,
+    /// Releases being checked or probed ahead of Play. Apart from
+    /// `source_preloads`, so a slow file does not hold up other lookups.
+    pub(crate) source_opens: Arc<tokio::sync::Semaphore>,
     pub sessions: playback_session::PlaybackSessionManager,
     pub torrent: Arc<tokio::sync::RwLock<Option<Arc<torrent::TorrentManager>>>>,
     pub ws_tx: tokio::sync::broadcast::Sender<ws::WsEvent>,
@@ -523,6 +529,8 @@ impl AppContext {
     /// Call this when the server is stopping.
     pub async fn shutdown(&self) {
         self.source_preloads
+            .close();
+        self.source_opens
             .close();
         futures::join!(
             self.sessions

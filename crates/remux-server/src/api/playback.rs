@@ -1649,10 +1649,24 @@ static WARM_UPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// asking for the same title, so cutting one short makes Play ask again.
 const SOURCE_PRELOAD_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
 
-/// Only discover versions. Play still ranks the current user's sources, checks
-/// availability and probes the selected file. Never queue behind other warm-ups.
+/// How long after opening a title's release ahead of Play before doing it again.
+const SOURCE_OPEN_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(5 * 60);
+
+/// What a preload is for. A newer one for the same device and view replaces it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PreloadView {
+    Detail,
+    Resume,
+    NextUp,
+}
+
+/// Discover versions, then check or probe the one Play would pick if its service
+/// already holds it. Play still ranks the current user's sources and checks the
+/// selected file. Never queue behind other warm-ups.
 pub(crate) fn preload_first_source_list(
     ctx: &crate::AppContext,
+    view: PreloadView,
     user: &db::User,
     device: &auth::Device,
     start: u32,
@@ -1668,6 +1682,10 @@ pub(crate) fn preload_first_source_list(
     {
         return;
     }
+    let (id, user_id) = (item.id, user.id);
+    let latest = format!("preload-latest:{view:?}:{}:{user_id}", device.id);
+    ctx.store
+        .save(latest.clone(), id, SOURCE_OPEN_INTERVAL);
     let Ok(permit) = ctx
         .source_preloads
         .clone()
@@ -1675,7 +1693,6 @@ pub(crate) fn preload_first_source_list(
     else {
         return;
     };
-    let (id, user_id) = (item.id, user.id);
     if !ctx
         .store
         .insert(
@@ -1691,18 +1708,17 @@ pub(crate) fn preload_first_source_list(
         .access_token
         .clone();
     tokio::spawn(async move {
-        let _permit = permit;
         let preload = async {
             let Some(device) =
                 auth::Device::get_by_access_token(&ctx.db, token.expose()).await?
             else {
-                return Ok(());
+                return Ok(None);
             };
             if device.user_id != user_id {
-                return Ok(());
+                return Ok(None);
             }
             let Some(user) = db::User::get_by_id(&ctx.db, &user_id).await? else {
-                return Ok(());
+                return Ok(None);
             };
             if user.is_disabled()
                 || user
@@ -1710,26 +1726,87 @@ pub(crate) fn preload_first_source_list(
                     .as_ref()
                     .is_some_and(|p| !p.enable_media_playback)
             {
-                return Ok(());
+                return Ok(None);
             }
             let Some(mut media) = db::Media::get_by_id(&ctx.db, &id).await? else {
-                return Ok(());
+                return Ok(None);
             };
             if !matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode)
                 || media
                     .is_hidden_by_policy(&ctx.db, &user)
                     .await?
             {
-                return Ok(());
+                return Ok(None);
             }
             ctx.addons
                 .refresh_streams(&mut media, &ctx, Some(user_id))
-                .await
+                .await?;
+            anyhow::Ok(Some((user, device)))
         };
-        match tokio::time::timeout(SOURCE_PRELOAD_LIMIT, preload).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!(%error, "source preload failed"),
-            Err(_) => debug!("source preload timed out"),
+        let (user, device) =
+            match tokio::time::timeout(SOURCE_PRELOAD_LIMIT, preload).await {
+                Ok(Ok(Some(found))) => found,
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    warn!(%error, "source preload failed");
+                    return;
+                }
+                Err(_) => {
+                    debug!("source preload timed out");
+                    return;
+                }
+            };
+        // Opening a release asks its service for a link, so skip titles that
+        // were only passed by.
+        let still_latest = ctx
+            .store
+            .get::<Uuid>(latest)
+            .is_some_and(|latest| *latest == id);
+        if !still_latest {
+            return;
+        }
+        let Ok(_open) = ctx
+            .source_opens
+            .clone()
+            .try_acquire_owned()
+        else {
+            return;
+        };
+        drop(permit);
+        if !ctx
+            .store
+            .insert(
+                format!("preload-open:{user_id}:{id}"),
+                (),
+                SOURCE_OPEN_INTERVAL,
+            )
+        {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let open = async {
+            let source =
+                warm_source(&ctx, &user, &device, id, Some(user_id), is_held).await?;
+            if let Some(source) = &source {
+                crate::file_opening::fill(
+                    source,
+                    ctx.config
+                        .port,
+                )
+                .await;
+            }
+            anyhow::Ok(source)
+        };
+        match tokio::time::timeout(SOURCE_PRELOAD_LIMIT, open).await {
+            Ok(Ok(source)) => debug!(
+                opened = source.is_some(),
+                elapsed_ms = started
+                    .elapsed()
+                    .as_millis() as u64,
+                "source preload checked the release Play would pick"
+            ),
+            Ok(Err(error)) => debug!(%error, "source preload could not open a release"),
+            Err(_) => debug!("source preload timed out opening a release"),
         }
     });
 }
@@ -1834,7 +1911,9 @@ async fn warm_release(
     hold_until: tokio::time::Instant,
 ) {
     let started = std::time::Instant::now();
-    let source = warm_source(ctx, user, device, item_id).await;
+    // Only a torrent is warmed: resolving an uncached debrid release can add it
+    // to the debrid account for an episode that may not be played.
+    let source = warm_source(ctx, user, device, item_id, None, is_torrent).await;
     let source = match source {
         Ok(Some(source)) => source,
         Ok(None) => {
@@ -1936,13 +2015,39 @@ async fn warm_release(
     tokio::time::sleep_until(hold_until).await;
 }
 
+fn is_torrent(release: &db::Media) -> bool {
+    release
+        .stream_info
+        .as_ref()
+        .is_some_and(|si| si.is_p2p())
+}
+
+/// Whether opening `release` only reads a file that is already there. Resolving
+/// an uncached one can add it to the viewer's account, and the service behind a
+/// plain link may allow only one connection.
+fn is_held(release: &db::Media) -> bool {
+    release
+        .stream_info
+        .as_ref()
+        .is_some_and(|si| {
+            !si.is_p2p()
+                && (si.service_cached == Some(true)
+                    || si
+                        .descriptor
+                        .is_local())
+        })
+}
+
 /// The release PlaybackInfo would probe first for this device, probed. `None`
-/// when that is not a torrent, or the item has no streams (yet).
+/// when `accept` turns it down, or the item has no streams (yet). With
+/// `vod_viewer`, that user's Play reuses the check.
 async fn warm_source(
     ctx: &crate::AppContext,
     user: &db::User,
     device: &auth::Device,
     id: Uuid,
+    vod_viewer: Option<Uuid>,
+    accept: impl Fn(&db::Media) -> bool,
 ) -> anyhow::Result<Option<db::Media>> {
     let Some(media) = MediaResolveService::resolve_item(id, ctx).await? else {
         return Ok(None);
@@ -1997,15 +2102,8 @@ async fn warm_source(
     service
         .load(media, ranking, prefs)
         .await?;
-    // Only a torrent is warmed: resolving an uncached debrid release can add it
-    // to the debrid account for an episode that may not be played.
     service
-        .probe_first_if(ranking, prefs, |release| {
-            release
-                .stream_info
-                .as_ref()
-                .is_some_and(|si| si.is_p2p())
-        })
+        .probe_first_if(ranking, prefs, vod_viewer, accept)
         .await
 }
 
@@ -2575,6 +2673,7 @@ async fn videos_stream_inner(
                 })
                 .unwrap_or(false)
         {
+            crate::file_opening::player_opens(url);
             return Ok(axum::response::Redirect::temporary(url).into_response());
         }
 
@@ -2596,6 +2695,7 @@ async fn videos_stream_inner(
             response_headers,
         } = descriptor
         {
+            crate::file_opening::player_opens(&url);
             crate::stream::HttpSource {
                 url: url.clone(),
                 request_headers: request_headers.clone(),
@@ -2736,6 +2836,7 @@ async fn videos_stream_inner(
             response_headers,
         } = descriptor
         {
+            crate::file_opening::player_opens(&url);
             crate::stream::HttpSource {
                 url: url.clone(),
                 request_headers: request_headers.clone(),
@@ -3236,7 +3337,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        super::warm_source(ctx, &user, &device, episode.id)
+        super::warm_source(ctx, &user, &device, episode.id, None, super::is_torrent)
             .await
             .unwrap()
             .map(|source| source.id)

@@ -2188,7 +2188,14 @@ async fn resume_items(
             .take(limit as usize)
             .collect();
     }
-    super::playback::preload_first_source_list(&state.ctx, user, device, start, &items);
+    super::playback::preload_first_source_list(
+        &state.ctx,
+        super::playback::PreloadView::Resume,
+        user,
+        device,
+        start,
+        &items,
+    );
     Ok(Json(serde_json::json!({
         "Items": super::items::serialize_item_list(&items, q.fields.as_deref()),
         "TotalRecordCount": total,

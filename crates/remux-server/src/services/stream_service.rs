@@ -1174,16 +1174,18 @@ impl StreamService {
         ranking: Option<SourceRankingContext<'_>>,
         prefs: DefaultStreamPrefs<'_>,
     ) -> anyhow::Result<Option<db::Media>> {
-        self.probe_first_if(ranking, prefs, |_| true)
+        self.probe_first_if(ranking, prefs, None, |_| true)
             .await
     }
 
     /// [`Self::probe_first`], but `None` without probing anything when
-    /// `accept` turns down the release it would probe.
+    /// `accept` turns down the release it would probe. Only accepted releases
+    /// are probed as fallbacks. With `vod_viewer`, Play reuses the result.
     pub(crate) async fn probe_first_if(
         &self,
         ranking: Option<SourceRankingContext<'_>>,
         prefs: DefaultStreamPrefs<'_>,
+        vod_viewer: Option<Uuid>,
         accept: impl Fn(&db::Media) -> bool,
     ) -> anyhow::Result<Option<db::Media>> {
         let mut sel = self.select_streams();
@@ -1193,7 +1195,7 @@ impl StreamService {
         let Some(first) = candidates
             .into_iter()
             .next()
-            .filter(accept)
+            .filter(&accept)
         else {
             return Ok(None);
         };
@@ -1230,6 +1232,11 @@ impl StreamService {
             sel.restrict_resolution,
             sel.specific_requested,
         );
+        let pool: Vec<_> = pool
+            .iter()
+            .filter(|release| accept(release))
+            .cloned()
+            .collect();
         let (_, effective, _) = probe_stream(
             &first,
             url,
@@ -1237,10 +1244,10 @@ impl StreamService {
             limits.auto_next,
             limits.max_retries,
             crate::playback::probe::ProbeHedging::for_request(sel.specific_requested),
-            pool,
+            &pool,
             restrict_resolution,
             false,
-            None,
+            vod_viewer,
             port,
             &self
                 .ctx

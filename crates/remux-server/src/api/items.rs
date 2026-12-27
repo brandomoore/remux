@@ -1954,6 +1954,7 @@ pub async fn items(
     {
         super::playback::preload_first_source_list(
             &state.ctx,
+            super::playback::PreloadView::Detail,
             &user,
             &session.device,
             q.start_index

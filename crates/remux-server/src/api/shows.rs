@@ -337,6 +337,7 @@ pub async fn shows_nextup(
 
     super::playback::preload_first_source_list(
         &state.ctx,
+        super::playback::PreloadView::NextUp,
         &user,
         &session.device,
         q.start_index
@@ -632,6 +633,7 @@ async fn shows_nextup_all(
         .collect();
     super::playback::preload_first_source_list(
         &state.ctx,
+        super::playback::PreloadView::NextUp,
         user,
         device,
         q.start_index

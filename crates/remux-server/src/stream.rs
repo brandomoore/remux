@@ -409,6 +409,16 @@ impl StreamDescriptor {
         else {
             return Some(true);
         };
+        let direct = if remember.is_some() {
+            crate::resolved_link::get(
+                url,
+                "bytes=0-7",
+                std::time::Duration::from_secs(2),
+            )
+            .await
+        } else {
+            None
+        };
         // Let the first video ranges reuse the check's upstream connections,
         // including each redirect hop. Only the check has a total deadline.
         let mut request = if remember.is_some() {
@@ -423,13 +433,21 @@ impl StreamDescriptor {
         }
         request = request.header(http::header::RANGE, "bytes=0-7");
 
-        let mut response = match request
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(e) if e.is_timeout() && !e.is_connect() => return None,
-            Err(_) => return Some(false),
+        let mut response = match direct {
+            Some(response) => response,
+            None => match request
+                .send()
+                .await
+            {
+                Ok(response) => {
+                    if remember.is_some() {
+                        crate::resolved_link::remember(url, &response);
+                    }
+                    response
+                }
+                Err(e) if e.is_timeout() && !e.is_connect() => return None,
+                Err(_) => return Some(false),
+            },
         };
         if response
             .status()
@@ -443,12 +461,11 @@ impl StreamDescriptor {
         // Read only until the magic-number prefix is available; servers that
         // ignore Range must not trigger a full download.
         let mut head = Vec::with_capacity(8);
+        let body_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while head.len() < 8 {
-            match response
-                .chunk()
-                .await
-            {
-                Ok(Some(chunk)) => head.extend_from_slice(&chunk),
+            match tokio::time::timeout_at(body_deadline, response.chunk()).await {
+                Ok(Ok(Some(chunk))) => head.extend_from_slice(&chunk),
                 _ => break,
             }
         }
@@ -953,7 +970,7 @@ const AIOSTREAMS_ERROR_CLIPS: &[&str] = &[
 ];
 
 /// Whether `url` (after redirects) is one of [`AIOSTREAMS_ERROR_CLIPS`].
-fn is_aiostreams_error_clip(url: &reqwest::Url) -> bool {
+pub(crate) fn is_aiostreams_error_clip(url: &reqwest::Url) -> bool {
     url.path()
         .rsplit_once("/static/")
         .is_some_and(|(_, clip)| AIOSTREAMS_ERROR_CLIPS.contains(&clip))
@@ -971,7 +988,7 @@ fn is_aiostreams_downloading_clip(url: &reqwest::Url) -> bool {
 const ARCHIVE_MAGIC: &[&[u8]] =
     &[b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c", b"PK\x03\x04"];
 
-static STREAM_PROXY_CLIENT: std::sync::LazyLock<reqwest::Client> =
+pub(crate) static STREAM_PROXY_CLIENT: std::sync::LazyLock<reqwest::Client> =
     std::sync::LazyLock::new(|| {
         reqwest::Client::builder()
             .user_agent("remux-server/1.0")
@@ -1073,6 +1090,34 @@ impl HttpSource {
                     .and_then(parse_open_or_finite_range)
             })
             .flatten();
+        // Custom headers can decide where a link leads, and librqbit's ranges
+        // are rewritten below.
+        let resolvable = !bound_finite_ranges
+            && self
+                .request_headers
+                .is_empty();
+        let direct = match headers
+            .get(http::header::RANGE)
+            .and_then(|value| {
+                value
+                    .to_str()
+                    .ok()
+            })
+            .filter(|_| resolvable)
+        {
+            Some(range) => {
+                if let Some(response) = crate::file_opening::serve(&self.url, range) {
+                    return Ok(response);
+                }
+                crate::resolved_link::get(
+                    &self.url,
+                    range,
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+            }
+            None => None,
+        };
         let mut req = STREAM_PROXY_CLIENT
             .clone()
             .get(&self.url);
@@ -1087,10 +1132,19 @@ impl HttpSource {
             req = req.header(k.as_str(), v.as_str());
         }
 
-        let upstream = req
-            .send()
-            .await
-            .context_bad_request("upstream request failed")?;
+        let upstream = match direct {
+            Some(response) => response,
+            None => {
+                let response = req
+                    .send()
+                    .await
+                    .context_bad_request("upstream request failed")?;
+                if resolvable {
+                    crate::resolved_link::remember(&self.url, &response);
+                }
+                response
+            }
+        };
 
         // A resolve can fail after any liveness check; AIOStreams then
         // redirects to an error clip, which is not the release. Allow
