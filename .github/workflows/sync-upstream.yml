@@ -1,0 +1,23 @@
+name: Sync Remux upstream
+
+on:
+  schedule:
+    - cron: '23 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: sync-remux-main
+
+jobs:
+  sync:
+    if: github.repository == 'brandomoore/remux' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Merge upstream without overwriting fork commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main
