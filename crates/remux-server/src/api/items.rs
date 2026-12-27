@@ -1931,6 +1931,37 @@ pub async fn items(
         )
         .await;
 
+    // A single-title detail projection can ask about versions without
+    // requesting the expensive source list. Don't warm ordinary list pages.
+    if let (Some([id]), [item], Some(fields)) = (
+        q.ids
+            .as_deref(),
+        items
+            .items
+            .as_slice(),
+        q.fields
+            .as_deref(),
+    ) && item.id == *id
+        && q.limit == Some(1)
+        && q.search_term
+            .is_none()
+        && q.parent_id
+            .is_none()
+        && fields.contains(&api::ItemFields::MediaSourceCount)
+        && fields.contains(&api::ItemFields::Path)
+        && !fields.contains(&api::ItemFields::MediaSources)
+        && !fields.contains(&api::ItemFields::MediaStreams)
+    {
+        super::playback::preload_first_source_list(
+            &state.ctx,
+            &user,
+            &session.device,
+            q.start_index
+                .unwrap_or_default(),
+            &items.items,
+        );
+    }
+
     Ok(Json(serde_json::json!({
         "Items": items.serialized_items(),
         "TotalRecordCount": items.total_count,

@@ -8144,8 +8144,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn resume_preloads_only_the_leading_allowed_source_list() {
+    async fn preload_server() -> (
+        axum_test::TestServer,
+        crate::integration_test::TestGuard,
+        String,
+    ) {
         use crate::integration_test::{
             AUTH_HEADER, auth_header_with_token, new_test_server_with_config,
         };
@@ -8160,6 +8163,72 @@ mod tests {
         })
         .await
         .unwrap();
+        let login: serde_json::Value = server
+            .post("/users/authenticatebyname")
+            .add_header("authorization", AUTH_HEADER)
+            .json(&serde_json::json!({"Username": "test", "Pw": "test"}))
+            .await
+            .json();
+        let auth = auth_header_with_token(
+            login["AccessToken"]
+                .as_str()
+                .unwrap(),
+        );
+        (server, guard, auth)
+    }
+
+    #[tokio::test]
+    async fn detail_preloads_only_a_single_projected_version_lookup() {
+        let (server, guard, auth) = preload_server().await;
+        let ctx = &guard.0;
+        let (ids, stubs, movie) = stream_fixture(ctx, &["http://test.invalid/a"]).await;
+        let other = crate::integration_test::seed_movie(ctx).await;
+        let get = |query: &str| {
+            server
+                .get(&format!("/users/me/items?{query}"))
+                .add_header("authorization", &auth)
+        };
+        let fields = "Path,MediaSourceCount,Overview";
+        for query in [
+            format!("Ids={movie}&Limit=1&Fields=Path,Overview"),
+            format!("Ids={movie}&Limit=1&Fields={fields},MediaStreams"),
+            format!("Ids={movie},{}&Limit=1&Fields={fields}", other.id),
+            format!("Ids={movie}&Limit=1&Fields={fields}&StartIndex=1"),
+        ] {
+            get(&query)
+                .await
+                .assert_status_ok();
+            wait_for_preloads(ctx).await;
+            assert_eq!(stubs[0].calls(), 0, "{query}");
+        }
+        let detail: serde_json::Value =
+            get(&format!("Ids={movie}&Limit=1&Fields={fields}"))
+                .await
+                .json();
+        let item = &detail["Items"][0];
+        assert_eq!(
+            item["Id"],
+            movie
+                .simple()
+                .to_string()
+        );
+        assert!(
+            item.get("MediaSources")
+                .is_none()
+        );
+        wait_for_preloads(ctx).await;
+        assert_eq!(stubs[0].calls(), 1);
+        assert!(db::Media::stream_addons_refreshed(movie).contains_key(&ids[0]));
+        assert!(
+            ctx.sessions
+                .get_all()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_preloads_only_the_leading_allowed_source_list() {
+        let (server, guard, auth) = preload_server().await;
         let ctx = &guard.0;
         let (ids, stubs, movie) =
             stream_fixture(ctx, &["http://first.invalid/a", "http://second.invalid/b"])
@@ -8177,17 +8246,6 @@ mod tests {
              VALUES (?1, ?2, 60, '2026-01-01T10:00:00Z'), (?1, ?3, 60, '2026-01-01T11:00:00Z')",
         )
         .bind(user.id).bind(older.id).bind(movie).execute(&ctx.db).await.unwrap();
-        let login: serde_json::Value = server
-            .post("/users/authenticatebyname")
-            .add_header("authorization", AUTH_HEADER)
-            .json(&serde_json::json!({"Username": "test", "Pw": "test"}))
-            .await
-            .json();
-        let auth = auth_header_with_token(
-            login["AccessToken"]
-                .as_str()
-                .unwrap(),
-        );
         let page: serde_json::Value = server
             .get("/users/me/items/resume?StartIndex=1&Limit=1")
             .add_header("authorization", &auth)

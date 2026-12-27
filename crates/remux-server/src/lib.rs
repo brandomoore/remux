@@ -675,7 +675,7 @@ pub struct Config {
     /// tables and can corrupt fixture writes.
     #[serde(default)]
     pub disable_startup_tasks: bool,
-    /// Do not look up sources for the leading Resume and Next Up items.
+    /// Disable speculative source discovery on Resume, Next Up and title details.
     #[serde(default)]
     pub disable_source_preload: bool,
     /// TCP port range for librqbit peer connections.  Announced to trackers so
