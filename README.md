@@ -81,7 +81,7 @@ services:
 
 Opening the first page of Continue Watching or Next Up can contact the signed-in user's configured providers for the first movie or episode before Play. The same applies to a single-title detail request (`Ids` with one ID, `Limit=1`) asking for `Path` and `MediaSourceCount` without `MediaSources` or `MediaStreams`. The detail response does not wait for the lookup.
 
-Preloading uses normal source freshness rules and does not start playback or probe files. The server runs at most two of these lookups at once, skips repeats for 30 seconds per user and title, and stops waiting after 10 seconds. Set `DISABLE_SOURCE_PRELOAD=true` to turn it off.
+Preloading uses normal source freshness rules and does not start playback or probe files. The server runs at most two of these lookups at once, skips repeats for 30 seconds per user and title, and gives up after 45 seconds. Pressing Play during a lookup waits for that one instead of starting another. Set `DISABLE_SOURCE_PRELOAD=true` to turn it off.
 
 For movies and episodes, Play can reuse a successful HTTP range check or video probe from the version list for up to 10 seconds for the same user, release and URL. The range check and video proxy share a connection pool so playback can reuse open connections. Each video request still follows redirects and fetches fresh bytes. This does not cache playback decisions or video data. Live TV, downloads and sources requiring custom request headers still check independently.
 

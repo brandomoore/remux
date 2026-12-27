@@ -7967,11 +7967,13 @@ mod tests {
         /// 0 serves `url`, 1 serves nothing, 2 fails, 3 serves two copies
         /// (`url` and a second path) with no filename or size, like an IPTV
         /// provider listing two versions of a title, 4 serves a torrent with
-        /// `url` as its info hash, 5 fails after 200 ms, like a timeout.
+        /// `url` as its info hash, 5 fails after 200 ms, like a timeout, 6
+        /// serves `url` once `gate` has a permit.
         mode: std::sync::atomic::AtomicU8,
         calls: std::sync::atomic::AtomicUsize,
         /// [`StreamAddon::max_concurrent_streams`]; 0: none.
         max_streams: std::sync::atomic::AtomicUsize,
+        gate: tokio::sync::Semaphore,
     }
 
     impl FixedStream {
@@ -8009,10 +8011,18 @@ mod tests {
                 .mode
                 .load(SeqCst)
             {
-                0 => Ok(vec![crate::stream::StreamInfo {
-                    descriptor: crate::stream::StreamDescriptor::http(self.url),
-                    ..Default::default()
-                }]),
+                mode @ (0 | 6) => {
+                    if mode == 6 {
+                        let _open = self
+                            .gate
+                            .acquire()
+                            .await?;
+                    }
+                    Ok(vec![crate::stream::StreamInfo {
+                        descriptor: crate::stream::StreamDescriptor::http(self.url),
+                        ..Default::default()
+                    }])
+                }
                 1 => Ok(vec![]),
                 3 => Ok([
                     self.url
@@ -8083,6 +8093,7 @@ mod tests {
                 mode: Default::default(),
                 calls: Default::default(),
                 max_streams: Default::default(),
+                gate: tokio::sync::Semaphore::new(0),
             });
             runtimes.push(AddonRuntime {
                 row,
@@ -8224,6 +8235,47 @@ mod tests {
                 .get_all()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn play_takes_a_slow_preload_instead_of_asking_again() {
+        let (server, guard, auth) = preload_server().await;
+        let ctx = &guard.0;
+        let (_, stubs, movie) = stream_fixture(ctx, &["http://slow.invalid/a"]).await;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        stubs[0].set_mode(6);
+        server
+            .get(&format!(
+                "/users/me/items?Ids={movie}&Limit=1&Fields=Path,MediaSourceCount"
+            ))
+            .add_header("authorization", &auth)
+            .await
+            .assert_status_ok();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while stubs[0].calls() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Past a slow provider's answer, within its own request timeout.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let play = urls_for(ctx, movie, user.id);
+        let answer = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stubs[0]
+                .gate
+                .add_permits(1);
+        };
+        let (urls, ()) = tokio::join!(play, answer);
+        assert_eq!(urls, ["http://slow.invalid/a"]);
+        assert_eq!(stubs[0].calls(), 1);
     }
 
     #[tokio::test]

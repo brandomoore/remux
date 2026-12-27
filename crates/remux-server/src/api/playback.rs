@@ -1645,6 +1645,10 @@ const WARM_NEXT_GRACE: std::time::Duration = std::time::Duration::from_secs(3 * 
 /// its torrent.
 static WARM_UPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+/// Longer than a provider request may take. Play waits for a preload already
+/// asking for the same title, so cutting one short makes Play ask again.
+const SOURCE_PRELOAD_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// Only discover versions. Play still ranks the current user's sources, checks
 /// availability and probes the selected file. Never queue behind other warm-ups.
 pub(crate) fn preload_first_source_list(
@@ -1722,7 +1726,7 @@ pub(crate) fn preload_first_source_list(
                 .refresh_streams(&mut media, &ctx, Some(user_id))
                 .await
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(10), preload).await {
+        match tokio::time::timeout(SOURCE_PRELOAD_LIMIT, preload).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => warn!(%error, "source preload failed"),
             Err(_) => debug!("source preload timed out"),
