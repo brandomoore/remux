@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::sdks;
 use nutype::nutype;
+use uuid::Uuid;
 
 /// One shared Hunch pipeline for the process. Constructing it compiles every
 /// rule regex, so it must never be built per file, stream or request.
@@ -20,7 +21,25 @@ pub(crate) fn hunch() -> &'static hunch::Pipeline {
     static PIPELINE: OnceLock<hunch::Pipeline> = OnceLock::new();
     PIPELINE.get_or_init(hunch::Pipeline::new)
 }
-use uuid::Uuid;
+
+/// Ranking, grouping and the version list parse the same release repeatedly.
+/// Only reuse the parser output, never source availability or a user's ranking.
+pub(crate) fn parse_release(name: &str) -> Arc<hunch::HunchResult> {
+    static RELEASES: OnceLock<moka::sync::Cache<String, Arc<hunch::HunchResult>>> =
+        OnceLock::new();
+    let parse = || Arc::new(hunch().run(name));
+    if name.len() > 512 || name.contains("://") {
+        return parse();
+    }
+    RELEASES
+        .get_or_init(|| {
+            moka::sync::Cache::builder()
+                .max_capacity(2048)
+                .time_to_live(std::time::Duration::from_secs(120))
+                .build()
+        })
+        .get_with_by_ref(name, parse)
+}
 
 /// An http(s) address with a host.
 #[nutype(

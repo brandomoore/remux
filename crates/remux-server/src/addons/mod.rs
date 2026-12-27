@@ -4717,18 +4717,27 @@ impl AddonService {
                 )
             })
             .collect();
-        let probe_t = std::time::Instant::now();
-        let (fetched, probe_versions) = tokio::join!(
-            Self::fetch_streams(addons, media, ctx),
-            tokio::time::timeout(std::time::Duration::from_secs(5), probe_versions_fut,)
-        );
-        let probe_versions = match probe_versions {
-            Ok(v) => v,
-            Err(_) => {
-                debug!(remuxdb_elapsed = ?probe_t.elapsed(), "remuxdb probe timed out");
-                None
+        // Measure each branch before the join; the slower one masks the other.
+        let ((fetched, providers_elapsed), (probe_versions, remuxdb_elapsed)) = tokio::join!(
+            async {
+                let start = Instant::now();
+                let fetched = Self::fetch_streams(addons, media, ctx).await;
+                (fetched, start.elapsed())
+            },
+            async {
+                let start = Instant::now();
+                let versions = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    probe_versions_fut,
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    debug!("remuxdb probe timed out");
+                    None
+                });
+                (versions, start.elapsed())
             }
-        };
+        );
 
         let now = chrono::Utc::now().naive_utc();
         let mut sources: Vec<db::Media> = Vec::new();
@@ -4787,7 +4796,8 @@ impl AddonService {
             streams = sources.len(),
             sources = ?source_names,
             addons = stale.len(),
-            remuxdb_elapsed = ?probe_t.elapsed(),
+            ?providers_elapsed,
+            ?remuxdb_elapsed,
             elapsed = ?instant.elapsed(),
             "streams synced"
         );
@@ -8121,6 +8131,301 @@ mod tests {
             urls_for(ctx, movie, user).await,
             ["http://iptv/movie/7.mkv", "http://iptv/movie/7.mkv.copy"]
         );
+    }
+
+    #[tokio::test]
+    async fn resume_preloads_only_the_leading_allowed_source_list() {
+        use crate::integration_test::{
+            AUTH_HEADER, auth_header_with_token, new_test_server_with_config,
+        };
+        let (server, guard) = new_test_server_with_config(crate::Config {
+            database_url: Some("sqlite::memory:".into()),
+            torrent_http_port: None,
+            torrent_peer_port: None,
+            disable_dht: true,
+            disable_startup_tasks: true,
+            remuxdb_url: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let ctx = &guard.0;
+        let (ids, stubs, movie) =
+            stream_fixture(ctx, &["http://first.invalid/a", "http://second.invalid/b"])
+                .await;
+        let older = crate::integration_test::seed_movie(ctx).await;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        set_user_addon_override(&ctx.db, user.id, &ids[1..])
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO user_media_state (user_id, media_id, playback_position, last_played_at) \
+             VALUES (?1, ?2, 60, '2026-01-01T10:00:00Z'), (?1, ?3, 60, '2026-01-01T11:00:00Z')",
+        )
+        .bind(user.id).bind(older.id).bind(movie).execute(&ctx.db).await.unwrap();
+        let login: serde_json::Value = server
+            .post("/users/authenticatebyname")
+            .add_header("authorization", AUTH_HEADER)
+            .json(&serde_json::json!({"Username": "test", "Pw": "test"}))
+            .await
+            .json();
+        let auth = auth_header_with_token(
+            login["AccessToken"]
+                .as_str()
+                .unwrap(),
+        );
+        let page: serde_json::Value = server
+            .get("/users/me/items/resume?StartIndex=1&Limit=1")
+            .add_header("authorization", &auth)
+            .await
+            .json();
+        assert_eq!(
+            page["Items"][0]["Id"],
+            older
+                .id
+                .simple()
+                .to_string()
+        );
+        let resume: serde_json::Value = server
+            .get("/users/me/items/resume")
+            .add_header("authorization", &auth)
+            .await
+            .json();
+        assert_eq!(
+            resume["Items"][0]["Id"],
+            movie
+                .simple()
+                .to_string()
+        );
+        wait_for_preloads(ctx).await;
+        assert_eq!(stubs[1].calls(), 1);
+        assert!(db::Media::stream_addons_refreshed(movie).contains_key(&ids[1]));
+        assert_eq!(
+            urls_for(ctx, movie, user.id).await,
+            ["http://second.invalid/b"]
+        );
+        expire_addon(movie, ids[1]);
+        server
+            .get("/users/me/items/resume")
+            .add_header("authorization", &auth)
+            .await;
+        wait_for_preloads(ctx).await;
+        assert_eq!(stubs[0].calls(), 0);
+        assert_eq!(
+            stubs[1].calls(),
+            1,
+            "a repeated Home request must not refresh again"
+        );
+        assert!(
+            ctx.sessions
+                .get_all()
+                .is_empty()
+        );
+    }
+
+    async fn wait_for_preloads(ctx: &AppContext) {
+        let _idle = tokio::time::timeout(
+            Duration::from_secs(3),
+            ctx.source_preloads
+                .acquire_many(2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn source_preload_skips_busy_servers_and_rechecks_access() {
+        use crate::{
+            api::playback::preload_first_source_list,
+            integration_test::authenticated_server,
+        };
+        let (_server, guard, token) = authenticated_server().await;
+        let mut ctx = guard
+            .0
+            .clone();
+        ctx.config
+            .remuxdb_url = None;
+        let (_, stubs, movie) = stream_fixture(&ctx, &["http://test.invalid/a"]).await;
+        let device = db::auth::Device::get_by_access_token(&ctx.db, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut user = device
+            .user(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let items = [api::BaseItemDto {
+            id: movie,
+            type_: api::MediaType::Movie,
+            ..Default::default()
+        }];
+        preload_first_source_list(&ctx, &user, &device, 0, &items);
+        ctx.config
+            .disable_source_preload = false;
+        preload_first_source_list(&ctx, &user, &db::auth::Device::default(), 0, &items);
+        let mut container = items.clone();
+        container[0].type_ = api::MediaType::Series;
+        preload_first_source_list(&ctx, &user, &device, 0, &container);
+        let busy = ctx
+            .source_preloads
+            .try_acquire_many(2)
+            .unwrap();
+        preload_first_source_list(&ctx, &user, &device, 0, &items);
+        drop(busy);
+        assert_eq!(stubs[0].calls(), 0);
+
+        let snapshot = user.clone();
+        sqlx::query("UPDATE media SET certification_age = 16 WHERE id = ?")
+            .bind(movie)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        for (disabled, playback, age) in [
+            (true, true, None),
+            (false, false, None),
+            (false, true, Some(12)),
+            (false, true, None),
+        ] {
+            user.policy = Some(sqlx::types::Json(api::UserPolicy {
+                is_disabled: disabled,
+                enable_media_playback: playback,
+                max_parental_rating: age,
+                ..Default::default()
+            }));
+            user.save(&ctx.db)
+                .await
+                .unwrap();
+            preload_first_source_list(&ctx, &snapshot, &device, 0, &items);
+            wait_for_preloads(&ctx).await;
+            assert_eq!(
+                stubs[0].calls(),
+                usize::from(!disabled && playback && age.is_none())
+            );
+            ctx.store
+                .delete(format!("preload-sources:{}:{movie}", user.id));
+        }
+    }
+
+    #[tokio::test]
+    async fn extraction_flags_follow_each_sources_addon_and_fail_closed() {
+        use crate::services::StreamService;
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (ids, _, _) = stream_fixture(ctx, &["allowed", "denied"]).await;
+        sqlx::query("UPDATE addons SET subtitle_extraction = 1 WHERE id = ?")
+            .bind(ids[0])
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        let sources =
+            [Some(ids[0]), Some(ids[1]), Some(Uuid::new_v4()), None].map(|addon_id| {
+                db::Media {
+                    id: Uuid::new_v4(),
+                    stream_info: Some(crate::stream::StreamInfo {
+                        addon_id,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            });
+        let flags = StreamService::subtitle_extraction_by_id(&ctx.db, &sources).await;
+        assert_eq!(
+            sources
+                .each_ref()
+                .map(|s| flags[&s.id]),
+            [true, false, false, false]
+        );
+        let empty_db = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let flags = StreamService::subtitle_extraction_by_id(&empty_db, &sources).await;
+        assert!(
+            sources
+                .iter()
+                .all(|s| !flags[&s.id])
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "local PlaybackInfo timing with a large version list"]
+    async fn large_playback_inventory() {
+        use crate::integration_test::{
+            auth_header_with_token, authenticated_server, insert_test_source,
+        };
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let (ids, _, movie) = stream_fixture(ctx, &["local"]).await;
+        let template = insert_test_source(ctx).await;
+        let now = chrono::Utc::now().naive_utc();
+        let sources: Vec<_> = (0..555)
+            .map(|i| {
+                let mut stream = template.clone();
+                stream.id = Uuid::new_v4();
+                stream.parent_id = Some(movie);
+                stream.idx = Some(i);
+                stream.updated_at = now;
+                let si = stream
+                    .stream_info
+                    .as_mut()
+                    .unwrap();
+                si.addon_id = Some(ids[0]);
+                let name = format!("Movie.{i}.1080p.H264.mp4");
+                si.filename = Some(name.clone());
+                si.descriptor = crate::stream::StreamDescriptor::Local(name.into());
+                if i != 0 {
+                    stream.probe_data = None;
+                }
+                stream
+            })
+            .collect();
+        db::Media::insert(&ctx.db, &sources)
+            .await
+            .unwrap();
+        db::Media::record_stream_fetches(movie, &ids, now);
+        let route = format!("/items/{movie}/playbackinfo");
+        let auth = auth_header_with_token(&token);
+        for pass in 0..3 {
+            let start = Instant::now();
+            let response = server
+                .get(&route)
+                .add_header("authorization", &auth)
+                .await;
+            let inventory = start.elapsed();
+            let body: serde_json::Value = response.json();
+            let versions = body["MediaSources"]
+                .as_array()
+                .unwrap();
+            assert_eq!(versions.len(), sources.len());
+            assert_eq!(
+                versions[0]["Id"],
+                movie
+                    .simple()
+                    .to_string()
+            );
+            let start = Instant::now();
+            let selected = server
+                .post(&route)
+                .add_header("authorization", &auth)
+                .json(&serde_json::json!({"MediaSourceId": sources[0].id}))
+                .await;
+            let negotiation = start.elapsed();
+            let body: serde_json::Value = selected.json();
+            assert_eq!(
+                body["MediaSources"][0]["Id"],
+                sources[0]
+                    .id
+                    .simple()
+                    .to_string()
+            );
+            eprintln!("pass {pass}: GET {inventory:?}, POST {negotiation:?}");
+        }
     }
 
     /// A user whose `addon_users` override is `addons`, in that priority.

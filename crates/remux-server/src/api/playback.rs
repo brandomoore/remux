@@ -1645,6 +1645,91 @@ const WARM_NEXT_GRACE: std::time::Duration = std::time::Duration::from_secs(3 * 
 /// its torrent.
 static WARM_UPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+/// Only discover versions. Play still ranks the current user's sources, checks
+/// availability and probes the selected file. Never queue behind other warm-ups.
+pub(crate) fn preload_first_source_list(
+    ctx: &crate::AppContext,
+    user: &db::User,
+    device: &auth::Device,
+    start: u32,
+    items: &[api::BaseItemDto],
+) {
+    let Some(item) = items.first() else { return };
+    if ctx
+        .config
+        .disable_source_preload
+        || start != 0
+        || device.user_id != user.id
+        || !matches!(item.type_, api::MediaType::Movie | api::MediaType::Episode)
+    {
+        return;
+    }
+    let Ok(permit) = ctx
+        .source_preloads
+        .clone()
+        .try_acquire_owned()
+    else {
+        return;
+    };
+    let (id, user_id) = (item.id, user.id);
+    if !ctx
+        .store
+        .insert(
+            format!("preload-sources:{user_id}:{id}"),
+            (),
+            std::time::Duration::from_secs(30),
+        )
+    {
+        return;
+    }
+    let ctx = ctx.clone();
+    let token = device
+        .access_token
+        .clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let preload = async {
+            let Some(device) =
+                auth::Device::get_by_access_token(&ctx.db, token.expose()).await?
+            else {
+                return Ok(());
+            };
+            if device.user_id != user_id {
+                return Ok(());
+            }
+            let Some(user) = db::User::get_by_id(&ctx.db, &user_id).await? else {
+                return Ok(());
+            };
+            if user.is_disabled()
+                || user
+                    .policy
+                    .as_ref()
+                    .is_some_and(|p| !p.enable_media_playback)
+            {
+                return Ok(());
+            }
+            let Some(mut media) = db::Media::get_by_id(&ctx.db, &id).await? else {
+                return Ok(());
+            };
+            if !matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode)
+                || media
+                    .is_hidden_by_policy(&ctx.db, &user)
+                    .await?
+            {
+                return Ok(());
+            }
+            ctx.addons
+                .refresh_streams(&mut media, &ctx, Some(user_id))
+                .await
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(10), preload).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "source preload failed"),
+            Err(_) => debug!("source preload timed out"),
+        }
+    });
+}
+
 /// The episode after `episode` in its series, in season and episode order;
 /// specials (season 0) are neither followed nor warmed, as in Next Up.
 async fn next_episode(db: &sqlx::SqlitePool, episode: &db::Media) -> Option<db::Media> {

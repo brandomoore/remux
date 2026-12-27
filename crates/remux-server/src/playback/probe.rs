@@ -1,7 +1,6 @@
 use crate::{
     ResultExt, api,
     common::{HideConsole, TickUnit, ToRunTimeTicks},
-    conversions::apply_filename_guess,
     db,
     device_profile::{AudioCodec, SubtitleCodec, VideoCodec},
 };
@@ -1512,11 +1511,10 @@ async fn with_stored_probe(
     })
 }
 
-/// Resolve probe data for a single source: cache hit → skip → live probe with fallback.
+/// Resolve probe data for a selected source: cache hit or live probe with fallback.
 pub(crate) async fn probe_stream(
     stream: &db::Media,
     url_opt: Option<String>,
-    skip_probe: bool,
     timeout_secs: u64,
     auto_next_stream: bool,
     max_retries: usize,
@@ -1528,22 +1526,6 @@ pub(crate) async fn probe_stream(
     db: &sqlx::SqlitePool,
     store: &remux_utils::Store,
 ) -> axum_anyhow::ApiResult<(api::MediaSourceInfo, db::Media, ProbeOutcome)> {
-    if skip_probe {
-        let mut info = api::MediaSourceInfo::from(stream.clone());
-        // No real probe (RemuxDB miss, and this candidate isn't the one that
-        // gets an actual ffprobe) — best-effort fill from the release filename
-        // so ranking/display aren't comparing against a blank slate. Tagged
-        // FilenameGuess by `apply_filename_guess`, so it never counts as a
-        // completed probe (see `is_reusable_probe_cache` above).
-        if apply_filename_guess(&mut info, stream) {
-            let persisted = crate::conversions::filename_guess_persist_payload(&info);
-            if let Err(e) = db::Media::save_probe_data(db, &stream.id, &persisted).await
-            {
-                warn!(id = %stream.id, error = %e, "failed to persist filename-guessed probe data");
-            }
-        }
-        return Ok((info, stream.clone(), ProbeOutcome::Cached));
-    }
     let failed_before = probe_failed_recently(store, &stream.id);
     let _probe_guard = PROBE_LOCKS
         .lock(stream.id)
@@ -3744,7 +3726,6 @@ mod probe_tests {
             primary,
             // Nothing listens here: a second live probe would fail.
             Some("http://127.0.0.1:1/x.mkv".into()),
-            false,
             5,
             true,
             3,

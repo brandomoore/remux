@@ -77,6 +77,10 @@ services:
       - /remux/data:/data
 ```
 
+### Playback source preloading
+
+Opening the first page of Continue Watching or Next Up can contact the signed-in user's configured providers for the first movie or episode before Play. This uses normal source freshness rules and does not start playback or probe files. The server runs at most two of these lookups at once, skips repeats for 30 seconds per user and title, and stops waiting after 10 seconds. Set `DISABLE_SOURCE_PRELOAD=true` to turn it off.
+
 ### Low-memory servers
 
 If your server has less RAM than the size of the Remux database (`db.sqlite` in the data folder), library refreshes can cause a lot of disk reads. Setting `SQLITE_MMAP_SIZE=33554432` (32 MB) can reduce that. On other servers, leave it at the default, which is faster.

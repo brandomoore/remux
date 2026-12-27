@@ -774,7 +774,7 @@ impl StreamInfo {
             .or(self
                 .name
                 .as_deref())?;
-        crate::db::normalized_screen_size(&hunch::hunch(src), src)
+        crate::db::normalized_screen_size(&crate::common::parse_release(src), src)
     }
 }
 

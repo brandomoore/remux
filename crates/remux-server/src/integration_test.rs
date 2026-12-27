@@ -96,6 +96,7 @@ pub async fn new_test_server() -> Result<(TestServer, TestGuard)> {
         // Startup tasks (default catalog imports) hit the real TMDB API and write
         // studios, people and movies into the test DB while a test is running.
         disable_startup_tasks: true,
+        disable_source_preload: true,
         ..Default::default()
     })
     .await

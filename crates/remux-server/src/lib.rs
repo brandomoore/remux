@@ -364,6 +364,7 @@ pub async fn init_app(
         config,
         db: conn.clone(),
         store: Store::new_weighted(128 * 1024 * 1024),
+        source_preloads: Arc::new(tokio::sync::Semaphore::new(2)),
         sessions: playback_session::PlaybackSessionManager::new(transcode_sessions_dir),
         torrent: Arc::new(tokio::sync::RwLock::new(torrent_mgr.map(Arc::new))),
         ws_tx,
@@ -499,6 +500,7 @@ pub struct AppContext {
     pub config: Config,
     pub db: sqlx::SqlitePool,
     pub store: Store,
+    pub(crate) source_preloads: Arc<tokio::sync::Semaphore>,
     pub sessions: playback_session::PlaybackSessionManager,
     pub torrent: Arc<tokio::sync::RwLock<Option<Arc<torrent::TorrentManager>>>>,
     pub ws_tx: tokio::sync::broadcast::Sender<ws::WsEvent>,
@@ -520,6 +522,8 @@ impl AppContext {
     /// background services (torrent DHT, etc.) to release sockets immediately.
     /// Call this when the server is stopping.
     pub async fn shutdown(&self) {
+        self.source_preloads
+            .close();
         futures::join!(
             self.sessions
                 .stop_all(),
@@ -671,6 +675,9 @@ pub struct Config {
     /// tables and can corrupt fixture writes.
     #[serde(default)]
     pub disable_startup_tasks: bool,
+    /// Do not look up sources for the leading Resume and Next Up items.
+    #[serde(default)]
+    pub disable_source_preload: bool,
     /// TCP port range for librqbit peer connections.  Announced to trackers so
     /// they return us in peer lists.  Defaults to 6881.  Does not need to be
     /// forwarded/open for outbound-only operation, but must be a real port
@@ -935,6 +942,7 @@ impl Default for Config {
             sqlite_temp_store: db::TempStore::default(),
             disable_dht: false,
             disable_startup_tasks: false,
+            disable_source_preload: false,
             torrent_peer_port: default_torrent_peer_port(),
             bgutil_script_path: default_bgutil_script_path(),
             tmdb_base_url: default_tmdb_base_url(),

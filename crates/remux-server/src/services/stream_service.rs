@@ -294,26 +294,41 @@ impl StreamService {
     }
 
     /// Whether on-demand subtitle extraction is feasible for each source,
-    /// keyed by source ID. Looked up concurrently.
+    /// keyed by source ID. Hundreds of versions can share one addon.
     pub async fn subtitle_extraction_by_id(
         db: &sqlx::SqlitePool,
         sources: &[db::Media],
     ) -> std::collections::HashMap<Uuid, bool> {
-        futures::future::join_all(
-            sources
-                .iter()
-                .map(|source| async {
-                    (
-                        source.id,
-                        source
-                            .allows_subtitle_extraction(db)
-                            .await,
-                    )
-                }),
-        )
-        .await
-        .into_iter()
-        .collect()
+        let enabled = if sources
+            .iter()
+            .any(|s| {
+                s.subtitle_extraction_addon()
+                    .is_some()
+            }) {
+            match sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM addons WHERE subtitle_extraction = 1",
+            )
+            .fetch_all(db)
+            .await
+            {
+                Ok(ids) => ids,
+                Err(error) => {
+                    warn!(%error, "failed to load subtitle extraction permissions");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        sources
+            .iter()
+            .map(|source| {
+                let allowed = source
+                    .subtitle_extraction_addon()
+                    .is_some_and(|id| enabled.contains(&id));
+                (source.id, allowed)
+            })
+            .collect()
     }
 
     /// Capability-ranks `sources` in place, best first, as PlaybackInfo and
@@ -1218,7 +1233,6 @@ impl StreamService {
         let (_, effective, _) = probe_stream(
             &first,
             url,
-            false,
             timeout,
             limits.auto_next,
             limits.max_retries,
@@ -1257,6 +1271,22 @@ impl StreamService {
             .rank_candidates(std::mem::take(&mut sel.candidates), ranking, prefs)
             .await;
         sel.candidates = candidates;
+        let extraction = if extraction.is_empty()
+            && sel
+                .candidates
+                .len()
+                > 1
+        {
+            Self::subtitle_extraction_by_id(
+                &self
+                    .ctx
+                    .db,
+                &sel.candidates,
+            )
+            .await
+        } else {
+            extraction
+        };
         let preferred_probe_id = if sel.specific_requested {
             None
         } else {
@@ -1342,6 +1372,7 @@ impl StreamService {
             })
             .collect();
 
+        let mut guesses = Vec::new();
         let mut results = Vec::with_capacity(
             sel.candidates
                 .len(),
@@ -1350,57 +1381,62 @@ impl StreamService {
             .candidates
             .into_iter()
         {
-            let url_opt = stream
-                .stream_info
-                .as_ref()
-                .map(|si| {
-                    si.descriptor
-                        .server_input(stream.id, port)
-                });
             // Ranking already ran on what was known before probing, so a probe
             // of any other candidate could not change the order — only the
             // one auto-play plays is probed. A stale H.264 result elsewhere
             // gets its refresh when a client requests that stream directly.
             let skip_probe =
                 preferred_probe_id.is_some_and(|preferred| stream.id != preferred);
-            let timeout_secs = if stream
-                .stream_info
-                .as_ref()
-                .map_or(false, |si| si.is_p2p())
-            {
-                timeout_p2p
+            let probed = if skip_probe {
+                let mut info = api::MediaSourceInfo::from(stream.clone());
+                if crate::conversions::apply_filename_guess(&mut info, &stream) {
+                    guesses.push((
+                        stream.id,
+                        crate::conversions::filename_guess_persist_payload(&info),
+                    ));
+                }
+                Ok((info, stream.clone(), ProbeOutcome::Cached))
             } else {
-                timeout
-            };
-            let (pool, restrict_resolution) = self.fallback_for(
-                &stream,
-                &sel.probe_pool,
-                sel.restrict_resolution,
-                sel.specific_requested,
-            );
-            let allow_downloading_clip = sel.specific_requested;
-            let probed = probe_stream(
-                &stream,
-                url_opt,
-                skip_probe,
-                timeout_secs,
-                auto_next,
-                max_retries,
-                crate::playback::probe::ProbeHedging::for_request(
+                let info = stream
+                    .stream_info
+                    .as_ref();
+                let url_opt = info.map(|si| {
+                    si.descriptor
+                        .server_input(stream.id, port)
+                });
+                let timeout_secs = if info.is_some_and(|si| si.is_p2p()) {
+                    timeout_p2p
+                } else {
+                    timeout
+                };
+                let (pool, restrict_resolution) = self.fallback_for(
+                    &stream,
+                    &sel.probe_pool,
+                    sel.restrict_resolution,
                     sel.specific_requested,
-                ),
-                pool,
-                restrict_resolution,
-                allow_downloading_clip,
-                port,
-                &self
-                    .ctx
-                    .db,
-                &self
-                    .ctx
-                    .store,
-            )
-            .await;
+                );
+                probe_stream(
+                    &stream,
+                    url_opt,
+                    timeout_secs,
+                    auto_next,
+                    max_retries,
+                    crate::playback::probe::ProbeHedging::for_request(
+                        sel.specific_requested,
+                    ),
+                    pool,
+                    restrict_resolution,
+                    sel.specific_requested,
+                    port,
+                    &self
+                        .ctx
+                        .db,
+                    &self
+                        .ctx
+                        .store,
+                )
+                .await
+            };
             let mut external_subtitles = match subtitle_fetches.remove(&stream.id) {
                 Some(fetch) => fetch
                     .await
@@ -1594,6 +1630,16 @@ impl StreamService {
             });
         }
 
+        if let Err(error) = db::Media::save_filename_guesses(
+            &self
+                .ctx
+                .db,
+            &guesses,
+        )
+        .await
+        {
+            warn!(%error, "failed to persist filename-guessed probe data");
+        }
         Ok(ProbedStreams {
             results,
             specific_requested: sel.specific_requested,

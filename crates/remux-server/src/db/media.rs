@@ -2586,11 +2586,8 @@ impl Media {
         )
     }
 
-    /// On-demand subtitle extraction reads the whole file, so it only runs for
-    /// sources whose OpenDAL addon has opted in.
-    pub async fn allows_subtitle_extraction(&self, db: &SqlitePool) -> bool {
-        let Some(addon_id) = self
-            .stream_info
+    pub(crate) fn subtitle_extraction_addon(&self) -> Option<Uuid> {
+        self.stream_info
             .as_ref()
             .and_then(|si| {
                 si.addon_id
@@ -2599,7 +2596,12 @@ impl Media {
                             .addon_id()
                     })
             })
-        else {
+    }
+
+    /// On-demand subtitle extraction reads the whole file, so it only runs for
+    /// sources whose OpenDAL addon has opted in.
+    pub async fn allows_subtitle_extraction(&self, db: &SqlitePool) -> bool {
+        let Some(addon_id) = self.subtitle_extraction_addon() else {
             return false;
         };
         crate::addons::Addon::get(db, addon_id)
@@ -3245,6 +3247,30 @@ impl Media {
             .bind(id)
             .execute(db)
             .await?;
+        Ok(())
+    }
+
+    /// A real probe may have completed after this listing loaded its sources.
+    /// Never let a delayed estimate overwrite it, even on probe fallback.
+    pub(crate) async fn save_filename_guesses(
+        db: &SqlitePool,
+        guesses: &[(Uuid, MediaSourceInfo)],
+    ) -> Result<()> {
+        for chunk in guesses.chunks(CHUNK_SIZE) {
+            let mut query = sqlx::QueryBuilder::new("WITH guesses(id, data) AS (");
+            query.push_values(chunk, |mut row, (id, guess)| {
+                row.push_bind(id)
+                    .push_bind(sqlx::types::Json(guess));
+            });
+            query
+                .push(
+                    ") UPDATE media SET probe_data = guesses.data FROM guesses \
+                     WHERE media.id = guesses.id AND media.probe_data IS NULL",
+                )
+                .build()
+                .execute(db)
+                .await?;
+        }
         Ok(())
     }
 

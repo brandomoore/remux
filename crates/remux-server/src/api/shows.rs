@@ -335,6 +335,14 @@ pub async fn shows_nextup(
         item.user_data = Some(api::db_state_to_dto(s.clone(), &ep));
     }
 
+    super::playback::preload_first_source_list(
+        &state.ctx,
+        &user,
+        &session.device,
+        q.start_index
+            .unwrap_or(0),
+        std::slice::from_ref(&item),
+    );
     Ok(Json(api::BaseItemDtoQueryResult {
         items: vec![item],
         total_record_count: 1,
@@ -622,6 +630,14 @@ async fn shows_nextup_all(
                 .unwrap_or(u32::MAX) as usize,
         )
         .collect();
+    super::playback::preload_first_source_list(
+        &state.ctx,
+        user,
+        device,
+        q.start_index
+            .unwrap_or(0),
+        &items,
+    );
     Ok(Json(serde_json::json!({
         "Items": super::items::serialize_item_list(&items, q.fields.as_deref()),
         "TotalRecordCount": total,

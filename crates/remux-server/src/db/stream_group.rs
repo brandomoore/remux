@@ -812,7 +812,7 @@ fn release_name_audio_languages(info: &StreamInfo) -> Vec<String> {
                 .is_empty()
         })
     {
-        let parsed = common::hunch().run(line);
+        let parsed = common::parse_release(line);
         for name in parsed.languages() {
             if let Some(code) = remux_sdks::remux::language_code_from_name(name) {
                 if !codes
@@ -854,7 +854,7 @@ pub(crate) fn detect_stream_quality(
 
     let (best_raw, best) = candidates
         .iter()
-        .map(|s| (*s, common::hunch().run(s)))
+        .map(|s| (*s, common::parse_release(s)))
         .max_by_key(|(_, p)| {
             (p.screen_size()
                 .is_some() as u8)

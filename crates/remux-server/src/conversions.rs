@@ -135,7 +135,7 @@ fn video_range_from_type(t: Option<&api::VideoRangeType>) -> Option<api::VideoRa
 }
 
 pub(crate) fn guess_media_source_from_filename(filename: &str) -> FilenameProbeGuess {
-    let parsed = hunch::hunch(filename);
+    let parsed = common::parse_release(filename);
     let mut media_streams = Vec::new();
 
     let codec = parsed
@@ -361,6 +361,7 @@ pub(crate) async fn apply_filename_probe_fallback(
     else {
         return;
     };
+    let mut guesses = Vec::new();
     for (info, source) in infos
         .iter_mut()
         .zip(sources.iter())
@@ -368,10 +369,10 @@ pub(crate) async fn apply_filename_probe_fallback(
         if !apply_filename_guess(info, source) {
             continue;
         }
-        let persisted = filename_guess_persist_payload(info);
-        if let Err(e) = db::Media::save_probe_data(db, &source.id, &persisted).await {
-            warn!(id = %source.id, error = %e, "failed to persist filename-guessed probe data");
-        }
+        guesses.push((source.id, filename_guess_persist_payload(info)));
+    }
+    if let Err(e) = db::Media::save_filename_guesses(db, &guesses).await {
+        warn!(error = %e, "failed to persist filename-guessed probe data");
     }
 }
 
@@ -1374,6 +1375,45 @@ mod tests {
                 .is_empty()
         );
         assert!(saved_probe.is_filename_guess());
+    }
+
+    #[tokio::test]
+    async fn late_filename_guesses_leave_a_concurrent_real_probe_intact() {
+        use crate::integration_test::{insert_test_source, new_test_server};
+        let (_server, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let real = insert_test_source(ctx).await;
+        let mut pending = real.clone();
+        pending.id = uuid::Uuid::new_v4();
+        pending.probe_data = None;
+        db::Media::insert(&ctx.db, &[pending.clone()])
+            .await
+            .unwrap();
+        let guess = filename_guess_persist_payload(&api::MediaSourceInfo {
+            bitrate: Some(1234),
+            ..Default::default()
+        });
+        db::Media::save_filename_guesses(
+            &ctx.db,
+            &[(real.id, guess.clone()), (pending.id, guess)],
+        )
+        .await
+        .unwrap();
+        for (id, expected_guess) in [(real.id, false), (pending.id, true)] {
+            let saved = db::Media::get_by_id(&ctx.db, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                saved
+                    .probe_data
+                    .unwrap()
+                    .is_filename_guess(),
+                expected_guess
+            );
+        }
     }
 
     #[tokio::test]
