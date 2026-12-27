@@ -1522,6 +1522,7 @@ pub(crate) async fn probe_stream(
     probe_pool: &[db::Media],
     restrict_resolution: bool,
     allow_downloading_clip: bool,
+    vod_viewer: Option<Uuid>,
     port: u16,
     db: &sqlx::SqlitePool,
     store: &remux_utils::Store,
@@ -1579,7 +1580,7 @@ pub(crate) async fn probe_stream(
                 .map(|si| &si.descriptor)
             {
                 Some(d) => {
-                    d.is_alive()
+                    d.available_for_playback(vod_viewer, stream.id, store)
                         .await
                 }
                 None => true,
@@ -1641,7 +1642,16 @@ pub(crate) async fn probe_stream(
     }
     match result {
         Ok((info, effective, true)) => Ok((info, effective, ProbeOutcome::Placeholder)),
-        Ok((info, effective, false)) => Ok((info, effective, ProbeOutcome::Probed)),
+        Ok((info, effective, false)) => {
+            if let Some(si) = &effective.stream_info
+                && is_reusable_probe_cache(&info)
+                && !si.is_other_file(info.size)
+            {
+                si.descriptor
+                    .remember_playable_video(vod_viewer, effective.id, store);
+            }
+            Ok((info, effective, ProbeOutcome::Probed))
+        }
         Err(error) if can_fallback_to_stale => {
             warn!(
                 id = %stream.id,
@@ -3733,6 +3743,7 @@ mod probe_tests {
             pool,
             false,
             false,
+            None,
             1,
             db,
             store,

@@ -340,6 +340,67 @@ impl StreamDescriptor {
     /// out, as a slow debrid resolve does, rather than answering as gone. A
     /// host that never accepts the connection is gone.
     pub(crate) async fn availability(&self) -> Option<bool> {
+        self.check_availability(None)
+            .await
+    }
+
+    fn availability_key(&self, viewer: Option<Uuid>, stream: Uuid) -> Option<String> {
+        use sha2::Digest;
+        let user = viewer?;
+        let Self::Http {
+            url,
+            request_headers,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if !request_headers.is_empty() {
+            return None;
+        }
+        let digest = sha2::Sha256::digest(url.as_bytes());
+        Some(format!("vod-available:{user}:{stream}:{digest:x}"))
+    }
+
+    const AVAILABILITY_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+    pub(crate) fn remember_playable_video(
+        &self,
+        viewer: Option<Uuid>,
+        stream: Uuid,
+        store: &remux_utils::Store,
+    ) {
+        if let Some(key) = self.availability_key(viewer, stream) {
+            store.save(key, (), Self::AVAILABILITY_TTL);
+        }
+    }
+
+    /// The version list and Play often validate the same HTTP release back to
+    /// back. Reuse a real video probe or complete prefix, not the lenient
+    /// "alive" verdict on an interrupted body.
+    pub(crate) async fn available_for_playback(
+        &self,
+        viewer: Option<Uuid>,
+        stream: Uuid,
+        store: &remux_utils::Store,
+    ) -> bool {
+        let key = self.availability_key(viewer, stream);
+        if let Some(key) = &key
+            && store
+                .get::<()>(key)
+                .is_some()
+        {
+            return true;
+        }
+        self.check_availability(key.map(|key| (store, key)))
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn check_availability(
+        &self,
+        remember: Option<(&remux_utils::Store, String)>,
+    ) -> Option<bool> {
         let Self::Http {
             url,
             request_headers,
@@ -383,11 +444,17 @@ impl StreamDescriptor {
                 _ => break,
             }
         }
-        Some(
-            !ARCHIVE_MAGIC
-                .iter()
-                .any(|magic| head.starts_with(magic)),
-        )
+        let alive = !ARCHIVE_MAGIC
+            .iter()
+            .any(|magic| head.starts_with(magic));
+        if alive
+            && head.len() >= 8
+            && response.status() == http::StatusCode::PARTIAL_CONTENT
+            && let Some((store, key)) = remember
+        {
+            store.save(key, (), Self::AVAILABILITY_TTL);
+        }
+        Some(alive)
     }
 
     /// Whether this descriptor is an HTTP stream that resolves (directly or via
@@ -1763,6 +1830,112 @@ mod tests {
                 alive,
                 "{path}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn playback_reuses_only_the_viewers_exact_http_release() {
+        let server = httpmock::MockServer::start();
+        let release = server.mock(|when, then| {
+            when.header("Range", "bytes=0-7");
+            then.status(206)
+                .body("abcdefgh");
+        });
+        let store = remux_utils::Store::new(100);
+        let user = uuid::Uuid::new_v4();
+        let id = uuid::Uuid::new_v4();
+        let source = StreamDescriptor::http(server.url("/file"));
+        for viewer in [
+            Some(user),
+            Some(user),
+            Some(uuid::Uuid::new_v4()),
+            None,
+            None,
+        ] {
+            assert!(
+                source
+                    .available_for_playback(viewer, id, &store)
+                    .await
+            );
+        }
+        release.assert_hits(4);
+        assert!(
+            source
+                .available_for_playback(Some(user), uuid::Uuid::new_v4(), &store)
+                .await
+        );
+        assert!(
+            StreamDescriptor::http(server.url("/changed"))
+                .available_for_playback(Some(user), id, &store)
+                .await
+        );
+        let with_headers = StreamDescriptor::Http {
+            url: server.url("/file"),
+            request_headers: [("Referer".into(), "https://example.org".into())].into(),
+            response_headers: Default::default(),
+        };
+        for _ in 0..2 {
+            assert!(
+                with_headers
+                    .available_for_playback(Some(user), id, &store)
+                    .await
+            );
+        }
+        release.assert_hits(8);
+    }
+
+    #[tokio::test]
+    async fn a_verified_video_probe_avoids_reopening_only_that_release() {
+        let server = httpmock::MockServer::start();
+        let origin = server.mock(|_, then| {
+            then.status(404);
+        });
+        let source = StreamDescriptor::http(server.url("/movie"));
+        let store = remux_utils::Store::new(100);
+        let user = Some(uuid::Uuid::new_v4());
+        let id = uuid::Uuid::new_v4();
+        source.remember_playable_video(user, id, &store);
+        assert!(
+            source
+                .available_for_playback(user, id, &store)
+                .await
+        );
+        origin.assert_hits(0);
+        assert!(
+            !source
+                .available_for_playback(None, id, &store)
+                .await
+        );
+        origin.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn playback_rechecks_failed_partial_or_archive_responses() {
+        let server = httpmock::MockServer::start();
+        let store = remux_utils::Store::new(100);
+        let viewer = Some(uuid::Uuid::new_v4());
+        let id = uuid::Uuid::new_v4();
+        for (path, status, body, alive) in [
+            ("/gone", 404, "not available", false),
+            ("/short", 206, "abc", true),
+            ("/ignored", 200, "abcdefgh", true),
+            ("/archive", 206, "PK\x03\x04abcd", false),
+        ] {
+            let origin = server.mock(|when, then| {
+                when.path(path);
+                then.status(status)
+                    .body(body);
+            });
+            let source = StreamDescriptor::http(server.url(path));
+            for _ in 0..2 {
+                assert_eq!(
+                    source
+                        .available_for_playback(viewer, id, &store)
+                        .await,
+                    alive
+                );
+            }
+            origin.assert_hits(2);
         }
     }
 

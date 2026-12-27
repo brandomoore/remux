@@ -1240,6 +1240,7 @@ impl StreamService {
             pool,
             restrict_resolution,
             false,
+            None,
             port,
             &self
                 .ctx
@@ -1326,6 +1327,20 @@ impl StreamService {
             .ok();
         }
 
+        let vod_viewer = self
+            .user_id
+            .filter(|_| {
+                item.as_ref()
+                    .is_some_and(|it| {
+                        matches!(it.kind, db::MediaKind::Movie | db::MediaKind::Episode)
+                    })
+            });
+        // Avoid one task and user-scope query per release on servers without
+        // subtitle providers. Local file hashes still need to be populated.
+        let has_subtitles = self
+            .ctx
+            .addons
+            .has_subtitle_provider();
         // Addon subtitles are fetched for every candidate that is probed or
         // already has real probe data: those are the sources that list
         // embedded tracks, so they must list the add-on ones too or a
@@ -1349,7 +1364,15 @@ impl StreamService {
                             .is_some()
                             && !pd.is_filename_guess()
                     });
-                probed || real_probe_data
+                (probed || real_probe_data)
+                    && (has_subtitles
+                        || stream
+                            .stream_info
+                            .as_ref()
+                            .is_some_and(|si| {
+                                si.descriptor
+                                    .is_local()
+                            }))
             })
             .filter_map(|stream| {
                 let mut media = item
@@ -1427,6 +1450,7 @@ impl StreamService {
                     pool,
                     restrict_resolution,
                     sel.specific_requested,
+                    vod_viewer,
                     port,
                     &self
                         .ctx

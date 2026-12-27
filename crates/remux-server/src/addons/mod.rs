@@ -2159,6 +2159,17 @@ impl AddonService {
             })
     }
 
+    pub(crate) fn has_subtitle_provider(&self) -> bool {
+        self.inner
+            .load()
+            .iter()
+            .any(|r| {
+                r.row
+                    .resources
+                    .contains(&ResourceType::Subtitles)
+            })
+    }
+
     /// Whether any enabled addon can track at all. Nothing can be connected to
     /// an addon that is not installed, so this answers without a query.
     pub fn has_media_tracker(&self) -> bool {
