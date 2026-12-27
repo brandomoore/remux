@@ -409,7 +409,15 @@ impl StreamDescriptor {
         else {
             return Some(true);
         };
-        let mut request = AVAILABILITY_CLIENT.get(url);
+        // Let the first video ranges reuse the check's upstream connections,
+        // including each redirect hop. Only the check has a total deadline.
+        let mut request = if remember.is_some() {
+            STREAM_PROXY_CLIENT
+                .get(url)
+                .timeout(std::time::Duration::from_secs(5))
+        } else {
+            AVAILABILITY_CLIENT.get(url)
+        };
         for (key, value) in request_headers {
             request = request.header(key.as_str(), value.as_str());
         }
@@ -1831,6 +1839,85 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn playback_reuses_the_check_connection_but_requests_fresh_bytes() {
+        use axum::{Router, extract::ConnectInfo, routing::get};
+        use std::net::SocketAddr;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url = format!(
+            "http://{}/movie",
+            listener
+                .local_addr()
+                .unwrap()
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/movie",
+            get(
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                      headers: http::HeaderMap| async move {
+                    tx.send(peer)
+                        .unwrap();
+                    let bytes = match headers[http::header::RANGE]
+                        .to_str()
+                        .unwrap()
+                    {
+                        "bytes=0-7" => "abcdefgh",
+                        "bytes=8-15" => "ijklmnop",
+                        _ => panic!("unexpected range"),
+                    };
+                    (http::StatusCode::PARTIAL_CONTENT, bytes)
+                },
+            ),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let store = remux_utils::Store::new(10);
+        assert!(
+            StreamDescriptor::http(url.clone())
+                .available_for_playback(
+                    Some(uuid::Uuid::new_v4()),
+                    uuid::Uuid::new_v4(),
+                    &store
+                )
+                .await
+        );
+        let source = HttpSource {
+            url,
+            request_headers: Default::default(),
+            response_headers: Default::default(),
+        };
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::RANGE,
+            http::HeaderValue::from_static("bytes=8-15"),
+        );
+        let response = source
+            .serve_inner(&headers, false)
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 8)
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(body.as_ref(), b"ijklmnop");
+        assert_eq!(
+            rx.try_recv()
+                .unwrap(),
+            rx.try_recv()
+                .unwrap()
+        );
     }
 
     #[tokio::test]

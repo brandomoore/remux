@@ -191,6 +191,15 @@ pub(crate) struct StreamMeta<'a> {
     pub title: Option<&'a str>,
 }
 
+fn display_language(lang: &str) -> String {
+    // Stored tracks can still use bibliographic codes (fre, ger, ...).
+    // Without normalization isolang scans every language name per track.
+    let name = Language::from_str(normalize_lang(lang))
+        .map(|language| language.to_name())
+        .unwrap_or(lang);
+    first_to_upper(name)
+}
+
 pub(crate) fn display_title_audio(m: &StreamMeta) -> Option<String> {
     let mut attrs: Vec<String> = vec![];
 
@@ -201,14 +210,7 @@ pub(crate) fn display_title_audio(m: &StreamMeta) -> Option<String> {
                 .to_ascii_lowercase()
                 .as_str(),
         ) {
-            let name = Language::from_str(lang)
-                .ok()
-                .map(|l| {
-                    l.to_name()
-                        .to_string()
-                })
-                .unwrap_or_else(|| lang.to_string());
-            attrs.push(first_to_upper(&name));
+            attrs.push(display_language(lang));
         }
     }
 
@@ -308,14 +310,7 @@ pub(crate) fn display_title_subtitle(m: &StreamMeta) -> Option<String> {
     let mut attrs: Vec<String> = vec![];
 
     if let Some(lang) = m.language {
-        let name = Language::from_str(lang)
-            .ok()
-            .map(|l| {
-                l.to_name()
-                    .to_string()
-            })
-            .unwrap_or_else(|| lang.to_string());
-        attrs.push(first_to_upper(&name));
+        attrs.push(display_language(lang));
     } else {
         attrs.push("Und".into());
     }
@@ -2360,6 +2355,23 @@ mod probe_tests {
             Some("4K HEVC HLG")
         );
         assert_eq!(title(api::VideoRangeType::Sdr).as_deref(), Some("4K HEVC"));
+    }
+
+    #[test]
+    fn stored_track_titles_match_ffprobe_for_bibliographic_languages() {
+        for (code, expected) in [
+            ("fre", "French"),
+            ("ger", "German"),
+            ("chi", "Chinese"),
+            ("xx-test", "Xx-test"),
+        ] {
+            let meta = StreamMeta {
+                language: Some(code),
+                ..Default::default()
+            };
+            assert_eq!(display_title_audio(&meta).as_deref(), Some(expected));
+            assert_eq!(display_title_subtitle(&meta).as_deref(), Some(expected));
+        }
     }
 
     #[test]
