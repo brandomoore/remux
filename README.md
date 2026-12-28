@@ -79,6 +79,8 @@ services:
 
 ### Playback source preloading
 
+Unaired episodes with no playable source return a playback error instead of a placeholder video. If automatic playback can't open a movie or episode at the preferred resolution, it can try a lower-resolution HTTP copy marked ready within the existing retry limit. Explicit version choices keep their resolution.
+
 Opening the first page of Continue Watching or Next Up can contact the signed-in user's configured providers for the first movie or episode before Play. The same applies to a single-title detail request (`Ids` with one ID, `Limit=1`) asking for `Path` and `MediaSourceCount` without `MediaSources` or `MediaStreams`. The detail response does not wait for the lookup.
 
 Preloading uses normal source freshness rules and does not start playback. The server runs at most two of these lookups at once, skips repeats for 30 seconds per user and title, and gives up after 45 seconds. Pressing Play during a lookup waits for that one instead of starting another.

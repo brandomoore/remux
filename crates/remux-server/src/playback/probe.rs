@@ -1559,6 +1559,13 @@ pub(crate) async fn probe_stream(
     } else {
         stream
     };
+    let fallback = if !restrict_resolution {
+        FallbackScope::Group
+    } else if vod_viewer.is_some() && !allow_downloading_clip {
+        FallbackScope::AutoVod
+    } else {
+        FallbackScope::SameResolution
+    };
     // The probe waited for just failed on this stream: take the release it fell
     // back to rather than sit through the same failure again.
     if !failed_before && probe_failed_recently(store, &stream.id) {
@@ -1567,7 +1574,7 @@ pub(crate) async fn probe_stream(
             probe_pool,
             auto_next_stream,
             max_retries,
-            restrict_resolution,
+            fallback,
             port,
         ) {
             if let Some(media) = with_stored_probe(&candidate, db, store).await {
@@ -1636,7 +1643,7 @@ pub(crate) async fn probe_stream(
         max_retries,
         hedging,
         probe_pool,
-        restrict_resolution,
+        fallback,
         allow_downloading_clip,
         port,
         db,
@@ -1705,12 +1712,26 @@ pub(crate) async fn probe_stream(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FallbackScope {
+    SameResolution,
+    AutoVod,
+    Group,
+}
+
+fn resolution_rank(tag: Option<&str>) -> Option<usize> {
+    let resolution = api::StreamResolution::from_hunch(tag?)?;
+    api::StreamResolution::all()
+        .iter()
+        .position(|r| r == &resolution)
+}
+
 fn select_candidates(
     primary: &db::Media,
     probe_pool: &[db::Media],
     auto_next_stream: bool,
     max_retries: usize,
-    restrict_resolution: bool,
+    scope: FallbackScope,
     port: u16,
 ) -> Vec<(db::Media, String)> {
     if !auto_next_stream {
@@ -1724,45 +1745,51 @@ fn select_candidates(
         .stream_info
         .as_ref()
         .and_then(|si| si.resolution_tag());
-    probe_pool
-        .iter()
-        .filter(|c| {
-            if c.id == primary.id {
-                return false;
-            }
-            // Never trigger downloads on confirmed uncached debrid siblings during automatic fallback
-            // (unknown cache state `None` remains eligible so non-reporting addons still failover).
-            if c.stream_info
-                .as_ref()
-                .is_some_and(|si| si.service_cached == Some(false))
-            {
-                return false;
-            }
-            let c_p2p = c
-                .stream_info
-                .as_ref()
-                .map_or(false, |si| si.is_p2p());
-            if c_p2p != pri_p2p {
-                return false;
-            }
-            if restrict_resolution {
-                let c_res = c
-                    .stream_info
-                    .as_ref()
-                    .and_then(|si| si.resolution_tag());
-                if c_res != pri_res {
-                    return false;
-                }
-            }
-            true
-        })
-        // In group-cascade mode (restrict_resolution=false) try all candidates;
-        // otherwise honour the configured retry cap.
-        .take(if restrict_resolution {
-            max_retries
-        } else {
-            usize::MAX
-        })
+    let limit = if scope == FallbackScope::Group {
+        usize::MAX
+    } else {
+        max_retries
+    };
+    let mut lower = Vec::new();
+    let mut selected = Vec::new();
+    let primary_rank = resolution_rank(pri_res.as_deref());
+    for c in probe_pool {
+        if selected.len() == limit {
+            break;
+        }
+        let Some(si) = &c.stream_info else { continue };
+        if c.id == primary.id
+            || si.service_cached == Some(false)
+            || si.is_p2p() != pri_p2p
+        {
+            continue;
+        }
+        if scope == FallbackScope::Group {
+            selected.push(c);
+            continue;
+        }
+        let tag = si.resolution_tag();
+        if tag == pri_res {
+            selected.push(c);
+        } else if scope == FallbackScope::AutoVod
+            && lower.len() < limit
+            && si.service_cached == Some(true)
+            && si
+                .descriptor
+                .as_http_url()
+                .is_some()
+            && let (Some(from), Some(to)) =
+                (primary_rank, resolution_rank(tag.as_deref()))
+            && to > from
+        {
+            lower.push(c);
+        }
+    }
+    // Only step down after the matching releases, within the same retry budget.
+    selected
+        .into_iter()
+        .chain(lower)
+        .take(limit)
         .filter_map(|c| {
             let url = c
                 .stream_info
@@ -1924,7 +1951,11 @@ where
         max_retries,
         ProbeHedging::default(),
         probe_pool,
-        restrict_resolution,
+        if restrict_resolution {
+            FallbackScope::SameResolution
+        } else {
+            FallbackScope::Group
+        },
         false,
         port,
         db,
@@ -1942,7 +1973,7 @@ async fn probe_with_fallback_options<F>(
     max_retries: usize,
     hedging: ProbeHedging,
     probe_pool: &[db::Media],
-    restrict_resolution: bool,
+    scope: FallbackScope,
     allow_downloading_clip: bool,
     port: u16,
     db: &sqlx::SqlitePool,
@@ -1963,7 +1994,7 @@ where
         probe_pool,
         auto_next_stream,
         max_retries,
-        restrict_resolution,
+        scope,
         port,
     );
 
@@ -2926,7 +2957,7 @@ mod probe_tests {
             &[primary.clone(), other],
             false,
             3,
-            false,
+            FallbackScope::Group,
             3000,
         );
         assert!(result.is_empty());
@@ -2937,7 +2968,8 @@ mod probe_tests {
         let primary = http_media("http://a.example.com");
         let other = http_media("http://b.example.com");
         let all = vec![primary.clone(), other];
-        let result = select_candidates(&primary, &all, true, 10, false, 3000);
+        let result =
+            select_candidates(&primary, &all, true, 10, FallbackScope::Group, 3000);
         assert!(
             result
                 .iter()
@@ -2950,7 +2982,8 @@ mod probe_tests {
         let primary = http_media("http://a.example.com");
         let p2p = p2p_media();
         let all = vec![primary.clone(), p2p];
-        let result = select_candidates(&primary, &all, true, 10, false, 3000);
+        let result =
+            select_candidates(&primary, &all, true, 10, FallbackScope::Group, 3000);
         assert!(result.is_empty());
     }
 
@@ -2961,8 +2994,41 @@ mod probe_tests {
         let other =
             http_media_with_filename("http://b.example.com", "Movie.720p.BluRay.mkv");
         let all = vec![primary.clone(), other];
-        let result = select_candidates(&primary, &all, true, 10, true, 3000);
+        let result = select_candidates(
+            &primary,
+            &all,
+            true,
+            10,
+            FallbackScope::SameResolution,
+            3000,
+        );
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn automatic_vod_steps_down_only_to_ready_copies_within_budget() {
+        let primary =
+            http_media_with_filename("http://a.example.com", "Movie.2160p.mkv");
+        let mut lower =
+            http_media_with_filename("http://b.example.com", "Movie.1080p.mkv");
+        lower
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .service_cached = Some(true);
+        let unknown =
+            http_media_with_filename("http://c.example.com", "Movie.1080p.mkv");
+        let same = http_media_with_filename("http://d.example.com", "Movie.2160p.mkv");
+        let all = [unknown, lower.clone(), same.clone()];
+        let ids = |scope, limit| {
+            select_candidates(&primary, &all, true, limit, scope, 3000)
+                .into_iter()
+                .map(|(m, _)| m.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(FallbackScope::AutoVod, 2), [same.id, lower.id]);
+        assert_eq!(ids(FallbackScope::AutoVod, 1), [same.id]);
+        assert_eq!(ids(FallbackScope::SameResolution, 2), [same.id]);
     }
 
     #[test]
@@ -2972,7 +3038,8 @@ mod probe_tests {
         let other =
             http_media_with_filename("http://b.example.com", "Movie.720p.BluRay.mkv");
         let all = vec![primary.clone(), other];
-        let result = select_candidates(&primary, &all, true, 10, false, 3000);
+        let result =
+            select_candidates(&primary, &all, true, 10, FallbackScope::Group, 3000);
         assert_eq!(result.len(), 1);
     }
 
@@ -2985,7 +3052,14 @@ mod probe_tests {
         let all: Vec<_> = std::iter::once(primary.clone())
             .chain(others)
             .collect();
-        let result = select_candidates(&primary, &all, true, 2, true, 3000);
+        let result = select_candidates(
+            &primary,
+            &all,
+            true,
+            2,
+            FallbackScope::SameResolution,
+            3000,
+        );
         assert!(result.len() <= 2);
     }
 
@@ -2998,7 +3072,8 @@ mod probe_tests {
         let all: Vec<_> = std::iter::once(primary.clone())
             .chain(others)
             .collect();
-        let result = select_candidates(&primary, &all, true, 1, false, 3000);
+        let result =
+            select_candidates(&primary, &all, true, 1, FallbackScope::Group, 3000);
         assert_eq!(result.len(), 5);
     }
 
@@ -3153,7 +3228,7 @@ mod probe_tests {
                 max_inflight: std::num::NonZeroUsize::new(2).unwrap(),
             },
             &all,
-            true,
+            FallbackScope::SameResolution,
             false,
             3000,
             &db,
@@ -3261,6 +3336,41 @@ mod probe_tests {
     }
 
     #[tokio::test]
+    async fn short_only_4k_copy_falls_back_to_ready_hd_for_auto_vod() {
+        let db = test_db().await;
+        let mut primary =
+            http_media_with_filename("http://a.example.com", "Movie.2160p.mkv");
+        primary.runtime = Some(9540);
+        let mut hd =
+            http_media_with_filename("http://b.example.com", "Movie.1080p.mkv");
+        hd.stream_info
+            .as_mut()
+            .unwrap()
+            .service_cached = Some(true);
+        let mut clip = video_probe().unwrap();
+        clip.0
+            .run_time_ticks = Some(135 * 10_000_000);
+        let (_, effective, placeholder) = probe_with_fallback_options(
+            primary,
+            Some("http://a.example.com".into()),
+            10,
+            true,
+            3,
+            ProbeHedging::default(),
+            std::slice::from_ref(&hd),
+            FallbackScope::AutoVod,
+            false,
+            3000,
+            &db,
+            queued_probe(vec![Ok(clip), video_probe()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effective.id, hd.id);
+        assert!(!placeholder);
+    }
+
+    #[tokio::test]
     async fn short_duration_skips_to_next() {
         let db = test_db().await;
         // 1 minute — well below the 3-minute threshold when runtime is unknown
@@ -3365,7 +3475,8 @@ mod probe_tests {
             si.service_cached = None;
         }
         let all = vec![primary.clone(), uncached, cached.clone(), unknown.clone()];
-        let result = select_candidates(&primary, &all, true, 5, false, 3000);
+        let result =
+            select_candidates(&primary, &all, true, 5, FallbackScope::Group, 3000);
         assert_eq!(
             result
                 .iter()
@@ -3427,7 +3538,7 @@ mod probe_tests {
             0,
             ProbeHedging::default(),
             &all,
-            false,
+            FallbackScope::Group,
             true,
             3000,
             &db,
@@ -3458,7 +3569,7 @@ mod probe_tests {
             0,
             ProbeHedging::default(),
             &all,
-            false,
+            FallbackScope::Group,
             false,
             3000,
             &db,
@@ -3516,7 +3627,7 @@ mod probe_tests {
             0,
             ProbeHedging::default(),
             &all,
-            false,
+            FallbackScope::Group,
             true,
             3000,
             &db,

@@ -570,6 +570,11 @@ async fn items_playbackinfo_inner(
         }));
     }
 
+    let unaired = is_unaired_episode(
+        title
+            .as_ref()
+            .unwrap_or(&media),
+    );
     // A pinned or picked stream is a child of the channel: the channel decides.
     let is_live = media.is_live()
         || title
@@ -1453,12 +1458,15 @@ async fn items_playbackinfo_inner(
         }
     }
 
-    let _error_code = if media_sources.is_empty() {
+    if media_sources.is_empty() && unaired {
+        return Ok(Json(api::PlaybackInfoResponse {
+            error_code: Some(api::PlaybackErrorCode::NoCompatibleStream),
+            ..Default::default()
+        }));
+    }
+    if media_sources.is_empty() {
         media_sources.push(no_streams_source(id));
-        Some(api::PlaybackErrorCode::NoCompatibleStream)
-    } else {
-        None
-    };
+    }
 
     if session
         .device
@@ -1482,7 +1490,6 @@ async fn items_playbackinfo_inner(
     let info = api::PlaybackInfoResponse {
         media_sources,
         play_session_id: Some(play_session_id),
-        // error_code,
         ..Default::default()
     };
 
@@ -1491,6 +1498,14 @@ async fn items_playbackinfo_inner(
 }
 
 static NO_STREAMS_VIDEO: &[u8] = include_bytes!("../../assets/no-streams.mp4");
+
+fn is_unaired_episode(item: &db::Media) -> bool {
+    item.kind == db::MediaKind::Episode
+        && item
+            .released_at
+            .or(item.digital_released_at)
+            .is_some_and(|date| date > chrono::Utc::now().naive_utc())
+}
 
 /// The placeholder source PlaybackInfo answers with when an item has nothing
 /// to play: a short "no streams" clip, so the client shows something instead
@@ -2492,6 +2507,21 @@ async fn videos_stream_inner(
                 download,
                 "stream lookup failed; serving no source: {e:#}"
             );
+            if !download
+                && db::Media::get_by_id(
+                    &state
+                        .ctx
+                        .db,
+                    &id,
+                )
+                .await?
+                .as_ref()
+                .is_some_and(is_unaired_episode)
+            {
+                return Err(
+                    anyhow!("episode has not aired").context_not_found("not found")
+                );
+            }
             return Ok(no_source_response(download));
         }
     };
@@ -5757,6 +5787,33 @@ mod tests {
         resp.assert_json_contains(&json!({
             "MediaSources": [{ "Id": media.id.simple().to_string() }]
         }));
+    }
+
+    #[tokio::test]
+    async fn unaired_episode_without_sources_never_plays_a_placeholder() {
+        let (server, guard, token) = authenticated_server().await;
+        let episode = crate::integration_test::seed_episode(&guard.0).await;
+        sqlx::query("UPDATE media SET released_at = datetime('now', '+7 days'), digital_released_at = NULL WHERE id = ?")
+            .bind(episode.id).execute(&guard.0.db).await.unwrap();
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let resp = server
+            .post(&format!("/items/{}/playbackinfo", episode.id))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({}))
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(body["ErrorCode"], "NoCompatibleStream");
+        assert_eq!(body["MediaSources"], json!([]));
+        server
+            .get(&format!(
+                "/videos/{0}/stream?Static=true&MediaSourceId={0}",
+                episode.id
+            ))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .expect_failure()
+            .await
+            .assert_status_not_found();
     }
 
     /// A series has no media of its own, as in Jellyfin: its streams are never
