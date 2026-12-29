@@ -1844,6 +1844,9 @@ pub struct GetItemsQuery {
     /// Server-only, scoped to this request's viewer. Never accept evidence from clients.
     #[serde(skip)]
     pub verified_episodes: Vec<Uuid>,
+    /// Only the season episode endpoint can request the full roster with previews.
+    #[serde(skip)]
+    pub season_roster: bool,
     pub user_id: Option<Uuid>,
     pub max_official_rating: Option<String>,
     #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]

@@ -5719,11 +5719,10 @@ impl Media {
                                 .digital_released_before
                                 .as_ref()
                             {
-                                push_release_date_filter(
+                                push_release_or_verified(
                                     &mut pre_qb,
-                                    "media",
                                     threshold,
-                                    true,
+                                    &filter.verified_episodes,
                                 );
                             }
                             pre_qb.push(")");
@@ -8538,8 +8537,9 @@ impl Media {
                             .clone()
                     })
                     .filter(|v| !v.is_empty()),
-                digital_released_before: digital_released_before
-                    .filter(|_| filter.is_missing != Some(true)),
+                digital_released_before: digital_released_before.filter(|_| {
+                    !filter.season_roster && filter.is_missing != Some(true)
+                }),
                 is_missing: filter.is_missing,
                 verified_episodes: filter
                     .verified_episodes
@@ -10627,6 +10627,18 @@ fn push_episode_availability(
     qb.push(")");
 }
 
+fn push_release_or_verified(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    threshold: NaiveDateTime,
+    verified: &[Uuid],
+) {
+    qb.push(" AND ((1=1");
+    push_release_date_filter(qb, "media", threshold, true);
+    qb.push(")");
+    push_verified_alternative(qb, verified);
+    qb.push(")");
+}
+
 pub(crate) fn push_next_episode_filter(
     qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
     threshold: Option<NaiveDateTime>,
@@ -10635,11 +10647,7 @@ pub(crate) fn push_next_episode_filter(
     // Next Up never inherits a positive library buffer. A stale digital date
     // must not override a newer premiere from an episode metadata refresh.
     if let Some(t) = threshold {
-        qb.push(" AND ((1=1");
-        push_release_date_filter(qb, "media", t.min(Utc::now().naive_utc()), true);
-        qb.push(")");
-        push_verified_alternative(qb, verified);
-        qb.push(")");
+        push_release_or_verified(qb, t.min(Utc::now().naive_utc()), verified);
     }
     push_episode_availability(qb, false, verified);
 }

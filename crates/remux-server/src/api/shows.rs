@@ -68,7 +68,8 @@ pub(super) enum EpisodeScope<'a> {
     Series(Uuid),
     Season(Uuid),
     Episodes(&'a [Uuid]),
-    Upcoming,
+    Resumable(Uuid),
+    Since(chrono::NaiveDateTime),
 }
 
 impl<'a> From<&'a api::GetItemsQuery> for EpisodeScope<'a> {
@@ -83,7 +84,7 @@ impl<'a> From<&'a api::GetItemsQuery> for EpisodeScope<'a> {
         } else if let Some(season) = q.season_id {
             Self::Season(season)
         } else {
-            Self::Upcoming
+            Self::Since(chrono::Utc::now().naive_utc())
         }
     }
 }
@@ -256,9 +257,14 @@ async fn indexed_episode_files(
                 }
                 qb.push(")");
             }
-            EpisodeScope::Upcoming => {
-                qb.push(" AND COALESCE(e.released_at, e.digital_released_at) > ")
-                    .push_bind(chrono::Utc::now().naive_utc());
+            EpisodeScope::Resumable(user_id) => {
+                qb.push(" AND e.id IN (SELECT media_id FROM user_media_state WHERE user_id = ")
+                    .push_bind(user_id)
+                    .push(" AND playback_position > 0)");
+            }
+            EpisodeScope::Since(start) => {
+                qb.push(" AND COALESCE(e.released_at, e.digital_released_at) >= ")
+                    .push_bind(start);
             }
         }
         let files = qb
@@ -294,6 +300,11 @@ pub async fn shows_episodes(
     Query(eq): Query<api::EpisodesQuery>,
 ) -> Result<impl IntoResponse> {
     let mut q = api::GetItemsQuery::from(eq);
+    q.season_roster = q
+        .season_id
+        .is_some()
+        && q.is_missing
+            .is_none();
     // Filter episodes directly so seasons without release dates (notably specials)
     // do not disappear during a season-item lookup.
     if q.season_id
@@ -636,8 +647,14 @@ pub(crate) async fn next_up_candidates(
         return Ok(Vec::new());
     }
 
+    // Date-only premieres are stored at midnight UTC. The viewer's schedule
+    // may still say tomorrow, so include today's indexed copies as evidence.
+    let today = chrono::Utc::now()
+        .date_naive()
+        .and_time(chrono::NaiveTime::MIN);
     let verified =
-        verified_episodes(state, user, &server_config, EpisodeScope::Upcoming).await?;
+        verified_episodes(state, user, &server_config, EpisodeScope::Since(today))
+            .await?;
     let mut series_ids: Vec<Uuid> = Vec::with_capacity(active_series.len());
     let mut series_last_activity: HashMap<Uuid, chrono::NaiveDateTime> =
         HashMap::with_capacity(active_series.len());
@@ -944,7 +961,7 @@ pub async fn shows_upcoming(
     )
     .await;
     let verified =
-        verified_episodes(&state, &user, &config, EpisodeScope::Upcoming).await?;
+        verified_episodes(&state, &user, &config, EpisodeScope::Since(now)).await?;
     let result = db::Media::get_by_filter(
         &state
             .ctx
@@ -2018,6 +2035,152 @@ pub(crate) mod test {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn episode_availability_season_roster_includes_future_previews() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use http::header::{AUTHORIZATION, HeaderValue};
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let get = async |path: String| {
+            let response = server
+                .get(&path)
+                .add_header(AUTHORIZATION, auth.clone())
+                .await;
+            response.assert_status_ok();
+            response.json::<serde_json::Value>()
+        };
+        let (series, episodes) =
+            insert_series_with_episodes(db, "Roster", &["Aired", "Preview"]).await;
+        let season = episodes[0]
+            .parent_id
+            .unwrap();
+        let future = chrono::Utc::now().naive_utc() + chrono::Duration::days(3);
+        sqlx::query(
+            "UPDATE media SET released_at = ?, digital_released_at = ? WHERE id = ?",
+        )
+        .bind(future)
+        .bind(future)
+        .bind(episodes[1].id)
+        .execute(db)
+        .await
+        .unwrap();
+
+        let url = format!(
+            "/Shows/{}/Episodes?SeasonId={season}&Fields=MediaSources,Path",
+            series.id
+        );
+        let roster = get(url.clone()).await;
+        assert_eq!(roster["TotalRecordCount"], 2);
+        assert_eq!(roster["Items"][0]["PlayAccess"], "Full");
+        let preview = &roster["Items"][1];
+        assert_eq!(preview["Name"], "Preview");
+        assert_eq!(preview["Remux"]["HasVerifiedSource"], false);
+        assert_eq!(preview["LocationType"], "Virtual");
+        assert_eq!(preview["PlayAccess"], "None");
+        assert!(preview["MediaSources"].is_null() && preview["Path"].is_null());
+        let missing = get(format!("{url}&IsMissing=true")).await;
+        assert_eq!(missing["TotalRecordCount"], 1);
+        assert_eq!(missing["Items"][0]["Name"], "Preview");
+        for path in [
+            format!("{url}&IsMissing=false"),
+            format!("/shows/{}/episodes", series.id),
+            format!("/items?SeasonId={season}&IncludeItemTypes=Episode"),
+        ] {
+            let page = get(path).await;
+            assert_eq!(page["TotalRecordCount"], 1);
+            assert_eq!(page["Items"][0]["Name"], "Aired");
+        }
+    }
+
+    #[tokio::test]
+    async fn episode_availability_indexed_resume_and_same_day_next_up() {
+        use crate::addons::{
+            AddonRuntime,
+            addon::{Addon, set_user_addon_override},
+        };
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use http::header::{AUTHORIZATION, HeaderValue};
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let db = &ctx.db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let get = async |path: &str| {
+            let response = server
+                .get(path)
+                .add_header(AUTHORIZATION, auth.clone())
+                .await;
+            response.assert_status_ok();
+            response.json::<serde_json::Value>()
+        };
+        let user: Uuid = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let (series, episodes) =
+            insert_series_with_episodes(db, "Indexed resume", &["Watched", "Early"])
+                .await;
+        let now = chrono::Utc::now().naive_utc();
+        let tomorrow = now + chrono::Duration::days(1);
+        sqlx::query(
+            "UPDATE media SET released_at = ?, digital_released_at = ? WHERE id = ?",
+        )
+        .bind(tomorrow)
+        .bind(tomorrow)
+        .bind(episodes[1].id)
+        .execute(db)
+        .await
+        .unwrap();
+        insert_state(db, user, episodes[0].id, 1, 0, Some(now), Some(now)).await;
+        insert_state(db, user, episodes[1].id, 0, 120, None, Some(now)).await;
+        let addon = Uuid::new_v4();
+        sqlx::query(r#"INSERT INTO addons (id, name, preset, resources, types, is_default, created_at, updated_at)
+            VALUES (?, 'files', '{"kind":"opendal-local","config":{}}', '["stream"]', '["series"]', 0, datetime('now'), datetime('now'))"#)
+            .bind(addon).execute(db).await.unwrap();
+        ctx.addons
+            .replace_runtimes_for_test(vec![AddonRuntime {
+                row: Addon::get(db, addon)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                caps: Default::default(),
+            }]);
+        sqlx::query("INSERT INTO opendal_files (id, addon_id, media_kind, path, name, imdb_id, season, episode, size, scanned_at)
+            VALUES (?, ?, 'episode', 's01e02.mkv', 's01e02.mkv', ?, 1, 2, 1024, datetime('now'))")
+            .bind(Uuid::new_v4()).bind(addon).bind(series.external_ids.imdb.as_deref()).execute(db).await.unwrap();
+        let resume = "/Users/me/Items/Resume?MediaTypes=Video&Limit=1";
+        assert_eq!(get(resume).await["TotalRecordCount"], 0);
+        set_user_addon_override(db, user, &[addon])
+            .await
+            .unwrap();
+        let assert_verified = |page: serde_json::Value| {
+            assert_eq!(page["TotalRecordCount"], 1, "{page}");
+            let early = &page["Items"][0];
+            assert_eq!(early["Name"], "Early");
+            assert_eq!(early["Remux"]["HasVerifiedSource"], true);
+            assert_ne!(early["LocationType"], "Virtual");
+            assert_eq!(early["PlayAccess"], "Full");
+        };
+        assert_verified(get(resume).await);
+        assert_verified(get("/UserItems/Resume?MediaTypes=Video").await);
+
+        // The server's date-only premiere is today, while the schedule still says tomorrow.
+        sqlx::query("UPDATE media SET released_at = ? WHERE id = ?")
+            .bind(
+                now.date()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap(),
+            )
+            .bind(episodes[1].id)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_verified(get("/shows/nextup").await);
+        assert_verified(get(&format!("/shows/nextup?SeriesId={}", series.id)).await);
     }
 
     #[tokio::test]

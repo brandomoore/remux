@@ -79,9 +79,11 @@ services:
 
 ### Episode availability
 
+Omit `IsMissing` on `/Shows/{id}/Episodes?SeasonId=…` for one season roster including future previews, even with digital release filtering enabled. Previews without a verified source are virtual and have no playable versions. Other browsing routes keep their release filters.
+
 `IsMissing=false` and Next Up exclude unaired episodes unless Remux has evidence of a source for that viewer. `IsMissing=true` lists those missing episodes as virtual, without playable versions. Episode lists use the provider’s premiere date, falling back to the digital date when absent.
 
-`Remux.HasVerifiedSource` is positive evidence, not a playback guarantee: a matching nonempty indexed local or WebDAV file, or a successful video probe for the same viewer, release and HTTP URL within the 10-second playback cache. Episode lists don’t query providers to fill this field. `false` doesn’t rule out on-demand playback once an episode airs.
+`Remux.HasVerifiedSource` is positive evidence, not a playback guarantee: a matching nonempty indexed local or WebDAV file, or a successful video probe for the same viewer, release and HTTP URL within the 10-second playback cache. Resume checks in-progress episodes even when only `MediaTypes=Video` is specified. Next Up checks indexed copies from today (UTC) onward to account for schedule differences. Episode lists don’t query providers to fill this field. `false` doesn’t rule out on-demand playback once an episode airs.
 
 ### Playback source preloading
 

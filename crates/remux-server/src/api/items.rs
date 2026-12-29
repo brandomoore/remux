@@ -631,14 +631,29 @@ async fn query_items(
             .db,
     )
     .await;
-    if q.is_missing
-        .is_some()
+    let resume_episodes = q
+        .filters
+        .as_ref()
+        .is_some_and(|filters| filters.contains(&api::ItemFilter::IsResumable))
+        && q.media_types
+            .as_ref()
+            .is_none_or(|types| types.contains(&api::MediaType::Video))
+        && q.get_requested_item_types()
+            .contains(&api::MediaType::Episode);
+    if resume_episodes
+        || q.is_missing
+            .is_some()
         || q.include_item_types
             .as_ref()
             .is_some_and(|kinds| kinds.contains(&api::MediaType::Episode))
     {
+        let scope = if resume_episodes {
+            super::shows::EpisodeScope::Resumable(user.id)
+        } else {
+            (&q).into()
+        };
         q.verified_episodes =
-            super::shows::verified_episodes(&state, user, &server_config, (&q).into())
+            super::shows::verified_episodes(&state, user, &server_config, scope)
                 .await?;
     }
     let _show_ungrouped = server_config
