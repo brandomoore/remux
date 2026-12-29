@@ -2109,14 +2109,15 @@ async fn resume_items(
         let mut query = q.clone();
         query.enable_resumable = Some(false);
         let now = chrono::Utc::now();
-        let candidates = next_up_candidates(&state, user.id, &query).await?;
+        let candidates = next_up_candidates(&state, user, &query).await?;
         let activity: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = candidates
             .into_iter()
             .filter(|(media, _)| {
                 !active_item_ids.contains(&media.id)
-                    && media
-                        .released_at
-                        .is_some_and(|date| date.and_utc() <= now)
+                    && (media.has_verified_source
+                        || media
+                            .released_at
+                            .is_some_and(|date| date.and_utc() <= now))
                     && media
                         .grandparent_id
                         .is_some_and(|id| !represented.contains(&id))

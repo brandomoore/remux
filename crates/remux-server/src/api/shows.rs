@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState, api, db,
-    db::{auth, media::push_release_date_filter},
+    db::{auth, media::push_next_episode_filter},
     services::resolve::ResolvedItem,
 };
 use axum_anyhow::ApiResult as Result;
@@ -62,6 +62,227 @@ pub async fn shows_seasons(
         "TotalRecordCount": items.total_count,
         "StartIndex": q.start_index.unwrap_or_default(),
     })))
+}
+
+pub(super) enum EpisodeScope<'a> {
+    Series(Uuid),
+    Season(Uuid),
+    Episodes(&'a [Uuid]),
+    Upcoming,
+}
+
+impl<'a> From<&'a api::GetItemsQuery> for EpisodeScope<'a> {
+    fn from(q: &'a api::GetItemsQuery) -> Self {
+        if let Some(ids) = q
+            .ids
+            .as_deref()
+        {
+            Self::Episodes(ids)
+        } else if let Some(series) = q.series_id {
+            Self::Series(series)
+        } else if let Some(season) = q.season_id {
+            Self::Season(season)
+        } else {
+            Self::Upcoming
+        }
+    }
+}
+
+/// Positive evidence only. Read recently validated, viewer-specific playback
+/// URLs and indexed files, never resolve a catalog page through stream addons.
+pub(super) async fn verified_episodes(
+    state: &AppState,
+    user: &db::User,
+    config: &api::ServerConfiguration,
+    requested: EpisodeScope<'_>,
+) -> Result<Vec<Uuid>> {
+    use crate::stream::StreamDescriptor;
+    let ctx = &state.ctx;
+    let scope: Vec<_> = ctx
+        .addons
+        .list_for_user(&ctx.db, Some(user.id))
+        .await
+        .into_iter()
+        .filter(|a| {
+            a.supports_type(&db::MediaKind::Episode)
+                && a.row
+                    .resources
+                    .contains(&remux_sdks::stremio::ResourceType::Stream)
+        })
+        .collect();
+    let mut rows = Vec::new();
+    for chunk in
+        StreamDescriptor::recently_probed_streams(user.id).chunks(db::CHUNK_SIZE)
+    {
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT s.* FROM media s JOIN media e ON e.id = s.parent_id \
+             WHERE s.kind = 'stream' AND e.kind = 'episode' AND s.enabled AND s.id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for &id in chunk {
+            sep.push_bind(id);
+        }
+        qb.push(") AND (e.streams_refreshed_at IS NULL OR s.updated_at >= e.streams_refreshed_at OR json_extract(s.stream_info, '$.addon_id') IS NOT NULL)");
+        rows.extend(
+            qb.build_query_as::<db::Media>()
+                .fetch_all(&ctx.db)
+                .await?,
+        );
+    }
+    let mut confirmed = Vec::new();
+    for row in rows {
+        let (Some(id), Some(info)) = (row.parent_id, &row.stream_info) else {
+            continue;
+        };
+        if let Some(addon) = info.addon_id {
+            if !scope
+                .iter()
+                .any(|a| {
+                    a.row
+                        .id
+                        == addon
+                })
+                || db::Media::stream_addons_failed(id).contains_key(&addon)
+                || db::Media::stream_addons_empty(id).contains(&addon)
+                || db::Media::stream_addons_refreshed(id).get(&addon)
+                    != Some(&row.updated_at)
+            {
+                continue;
+            }
+        }
+        if info
+            .descriptor
+            .recently_playable(user.id, row.id, &ctx.store)
+            && !crate::playback::probe::probe_failed_recently(&ctx.store, &row.id)
+        {
+            confirmed.push(row);
+        }
+    }
+    let libraries: Vec<_> = scope
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.row
+                    .preset
+                    .kind
+                    .as_str(),
+                "opendal-local" | "opendal-webdav"
+            )
+        })
+        .map(|a| {
+            a.row
+                .id
+        })
+        .collect();
+    confirmed.extend(indexed_episode_files(&ctx.db, &libraries, requested).await?);
+    if confirmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let groups = db::StreamGroup::list_enabled(&ctx.db).await?;
+    let mut ids = Vec::new();
+    for source in confirmed {
+        let Some(id) = source.parent_id else {
+            continue;
+        };
+        let mut visible = db::StreamGroup::lay_out(
+            &groups,
+            vec![source],
+            config
+                .stream_groups_show_ungrouped
+                .unwrap_or(true),
+            false,
+        );
+        if let Some(filter) = user
+            .policy
+            .as_ref()
+            .and_then(|policy| {
+                policy
+                    .stream_filter
+                    .as_ref()
+            })
+        {
+            visible = db::apply_stream_filter(filter, visible);
+        }
+        if !visible.is_empty() {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+async fn indexed_episode_files(
+    db: &sqlx::SqlitePool,
+    scope: &[Uuid],
+    requested: EpisodeScope<'_>,
+) -> Result<Vec<db::Media>> {
+    use crate::stream::{StreamDescriptor, StreamInfo};
+    // OpenDAL indexes physical files separately from catalog metadata. Match
+    // the series identity AND episode coordinates; a .strm URL isn't a file.
+    let mut confirmed = Vec::new();
+    if !scope.is_empty() {
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT e.id, f.addon_id, f.path, f.name, f.size
+             FROM opendal_files f JOIN media g ON g.kind = 'series' AND (
+                json_extract(g.external_ids, '$.imdb') = f.imdb_id OR
+                (json_extract(g.external_ids, '$.imdb') IS NULL AND
+                 json_extract(g.external_ids, '$.custom_stremio_id') = f.local_key))
+             JOIN media e ON e.grandparent_id = g.id AND e.kind = 'episode'
+               AND e.parent_idx = f.season AND e.idx = f.episode
+             WHERE f.media_kind = 'episode' AND f.size > 0
+               AND f.path NOT LIKE 'http://%' AND f.path NOT LIKE 'https://%'
+               AND f.addon_id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for &id in scope {
+            sep.push_bind(id);
+        }
+        qb.push(")");
+        match requested {
+            EpisodeScope::Series(id) => {
+                qb.push(" AND g.id = ")
+                    .push_bind(id);
+            }
+            EpisodeScope::Season(id) => {
+                qb.push(" AND e.parent_id = ")
+                    .push_bind(id);
+            }
+            EpisodeScope::Episodes(ids) => {
+                qb.push(" AND e.id IN (");
+                let mut sep = qb.separated(", ");
+                for &id in ids {
+                    sep.push_bind(id);
+                }
+                qb.push(")");
+            }
+            EpisodeScope::Upcoming => {
+                qb.push(" AND COALESCE(e.released_at, e.digital_released_at) > ")
+                    .push_bind(chrono::Utc::now().naive_utc());
+            }
+        }
+        let files = qb
+            .build_query_as::<(Uuid, Uuid, String, String, i64)>()
+            .fetch_all(db)
+            .await?;
+        for (id, addon_id, path, name, size) in files {
+            confirmed.push(db::Media {
+                parent_id: Some(id),
+                kind: db::MediaKind::Stream,
+                stream_info: Some(StreamInfo {
+                    descriptor: StreamDescriptor::Opendal { addon_id, path },
+                    addon_id: Some(addon_id),
+                    filename: Some(name.clone()),
+                    name: Some(name),
+                    size: Some(size),
+                    service_cached: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+    }
+    Ok(confirmed)
 }
 
 #[get("/shows/{id}/episodes")]
@@ -206,6 +427,13 @@ pub async fn shows_nextup(
     )
     .await;
     let release_threshold = server_config.release_date_threshold();
+    let verified = verified_episodes(
+        &state,
+        &user,
+        &server_config,
+        EpisodeScope::Series(grandparent_id),
+    )
+    .await?;
 
     // All released episodes for the series in watch order (season asc, episode asc)
     let mut ep_qb =
@@ -213,9 +441,7 @@ pub async fn shows_nextup(
     ep_qb
         .push_bind(grandparent_id)
         .push(" AND kind = 'episode'");
-    if let Some(t) = release_threshold {
-        push_release_date_filter(&mut ep_qb, "media", t, true);
-    }
+    push_next_episode_filter(&mut ep_qb, release_threshold, &verified);
     ep_qb.push(" ORDER BY COALESCE(parent_idx, 9999) ASC, COALESCE(idx, 9999) ASC");
     let episodes: Vec<db::Media> = ep_qb
         .build_query_as()
@@ -313,6 +539,7 @@ pub async fn shows_nextup(
     )
     .await;
     let mut ep = enriched.remove(0);
+    ep.has_verified_source = verified.contains(&ep.id);
     ep.images = db::MediaImage::get_for_media(
         &state
             .ctx
@@ -356,12 +583,13 @@ pub async fn shows_nextup(
 /// Select the next episode per started series, with its release-aware sort key.
 pub(crate) async fn next_up_candidates(
     state: &AppState,
-    user_id: Uuid,
+    user: &db::User,
     q: &api::GetItemsQuery,
 ) -> Result<Vec<(db::Media, chrono::DateTime<chrono::Utc>)>> {
     let enable_resumable = q
         .enable_resumable
         .unwrap_or(true);
+    let user_id = user.id;
     let date_cutoff = q
         .next_up_date_cutoff
         .as_deref()
@@ -408,6 +636,8 @@ pub(crate) async fn next_up_candidates(
         return Ok(Vec::new());
     }
 
+    let verified =
+        verified_episodes(state, user, &server_config, EpisodeScope::Upcoming).await?;
     let mut series_ids: Vec<Uuid> = Vec::with_capacity(active_series.len());
     let mut series_last_activity: HashMap<Uuid, chrono::NaiveDateTime> =
         HashMap::with_capacity(active_series.len());
@@ -427,9 +657,7 @@ pub(crate) async fn next_up_candidates(
         }
     }
     ep_qb.push(") AND kind = 'episode'");
-    if let Some(t) = release_threshold {
-        push_release_date_filter(&mut ep_qb, "media", t, true);
-    }
+    push_next_episode_filter(&mut ep_qb, release_threshold, &verified);
     ep_qb.push(
         " ORDER BY grandparent_id, COALESCE(parent_idx, 9999) ASC, COALESCE(idx, 9999) ASC",
     );
@@ -474,7 +702,8 @@ pub(crate) async fn next_up_candidates(
 
     // Group episodes by grandparent_id (order within each group preserved from query).
     let mut episodes_by_series: HashMap<Uuid, Vec<db::Media>> = HashMap::new();
-    for ep in all_episodes {
+    for mut ep in all_episodes {
+        ep.has_verified_source = verified.contains(&ep.id);
         if let Some(gid) = ep.grandparent_id {
             episodes_by_series
                 .entry(gid)
@@ -565,7 +794,11 @@ pub(crate) async fn next_up_candidates(
                         .copied()
                 })
                 .unwrap_or(epoch);
-            let effective = release.max(activity);
+            let effective = if release > chrono::Utc::now().naive_utc() {
+                activity
+            } else {
+                release.max(activity)
+            };
             (ep, effective)
         })
         .collect();
@@ -583,7 +816,7 @@ async fn shows_nextup_all(
     device: &auth::Device,
     q: api::GetItemsQuery,
 ) -> Result<Json<serde_json::Value>> {
-    let candidates = next_up_candidates(&state, user.id, &q).await?;
+    let candidates = next_up_candidates(&state, user, &q).await?;
     if candidates.is_empty() {
         return Ok(Json(serde_json::json!({
             "Items": [],
@@ -704,6 +937,14 @@ pub async fn shows_upcoming(
     let policy = user
         .policy
         .as_ref();
+    let config = db::Settings::get_config_or_default(
+        &state
+            .ctx
+            .db,
+    )
+    .await;
+    let verified =
+        verified_episodes(&state, &user, &config, EpisodeScope::Upcoming).await?;
     let result = db::Media::get_by_filter(
         &state
             .ctx
@@ -714,6 +955,7 @@ pub async fn shows_upcoming(
             grandparent_id: episode_grandparent_id,
             grandparent_ids: episode_grandparent_ids,
             released_after: Some(now),
+            verified_episodes: verified,
             digital_released_before: None,
             limit: q.limit,
             offset: q.start_index,
@@ -1735,6 +1977,157 @@ pub(crate) mod test {
                 .id
                 .simple()
                 .to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn indexed_files_must_match_viewer_series_and_episode() {
+        let db = test_db().await;
+        let (series, episodes) =
+            insert_series_with_episodes(&db, "Indexed", &["File", "URL"]).await;
+        let addon = Uuid::new_v4();
+        sqlx::query("INSERT INTO addons (id, name, created_at, updated_at) VALUES (?, 'files', datetime('now'), datetime('now'))")
+            .bind(addon).execute(&db).await.unwrap();
+        for (season, episode, path) in [
+            (1, 1, "s01e01.mkv"),
+            (2, 2, "s02e02.mkv"),
+            (1, 2, "https://example.invalid/lookup"),
+        ] {
+            sqlx::query("INSERT INTO opendal_files (id, addon_id, media_kind, path, name, imdb_id, season, episode, size, scanned_at) VALUES (?, ?, 'episode', ?, ?, ?, ?, ?, 1024, datetime('now'))")
+                .bind(Uuid::new_v4()).bind(addon).bind(path).bind(path).bind(series.external_ids.imdb.as_deref()).bind(season).bind(episode).execute(&db).await.unwrap();
+        }
+        let files =
+            indexed_episode_files(&db, &[addon], EpisodeScope::Series(series.id))
+                .await
+                .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].parent_id, Some(episodes[0].id));
+        assert!(
+            indexed_episode_files(
+                &db,
+                &[Uuid::new_v4()],
+                EpisodeScope::Series(series.id)
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            indexed_episode_files(&db, &[addon], EpisodeScope::Series(Uuid::new_v4()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn episode_availability_uses_only_current_viewer_evidence_before_paging() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use crate::stream::{StreamDescriptor, StreamInfo};
+        use http::header::{AUTHORIZATION, HeaderValue};
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let get = async |path: String| {
+            let response = server
+                .get(&path)
+                .add_header(AUTHORIZATION, auth.clone())
+                .await;
+            response.assert_status_ok();
+            response.json::<serde_json::Value>()
+        };
+        let (series, episodes) = insert_series_with_episodes(
+            db,
+            "Early series",
+            &["Aired", "Catalog", "Early"],
+        )
+        .await;
+        let now = chrono::Utc::now().naive_utc();
+        let future = now + chrono::Duration::days(3);
+        // Episode 2 retains an older digital date after a premiere correction.
+        sqlx::query("UPDATE media SET released_at = ?, digital_released_at = CASE WHEN idx = 3 THEN ? ELSE digital_released_at END WHERE grandparent_id = ? AND kind = 'episode' AND idx > 1")
+            .bind(future).bind(future).bind(series.id).execute(db).await.unwrap();
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        insert_state(db, user.id, episodes[0].id, 1, 0, Some(now), Some(now)).await;
+        db::Settings::set_config(
+            db,
+            &api::ServerConfiguration {
+                filter_by_digital_release_date: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let url = format!("/shows/{}/episodes", series.id);
+        let next = format!("/shows/nextup?seriesId={}", series.id);
+        let descriptor = StreamDescriptor::http("https://example.invalid/episode.mkv");
+        let mut source = db::Media {
+            kind: db::MediaKind::Stream,
+            parent_id: Some(episodes[2].id),
+            stream_info: Some(StreamInfo {
+                descriptor: descriptor.clone(),
+                service_cached: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        source
+            .save(db)
+            .await
+            .unwrap();
+        descriptor.remember_playable_video(
+            Some(Uuid::new_v4()),
+            source.id,
+            &guard
+                .0
+                .store,
+        );
+        let missing =
+            get(format!("{url}?IsMissing=true&Fields=MediaSources,Path")).await;
+        assert_eq!(missing["TotalRecordCount"], 2);
+        let catalog = &missing["Items"][0];
+        assert_eq!(catalog["LocationType"], "Virtual");
+        assert_eq!(catalog["PlayAccess"], "None");
+        assert_eq!(catalog["CanDownload"], false);
+        assert_eq!(catalog["IsPlaceHolder"], true);
+        assert_eq!(catalog["Remux"]["HasVerifiedSource"], false);
+        let detail =
+            get(format!("/items/{}?RemuxSkipSources=true", episodes[1].id)).await;
+        assert_eq!(detail["PlayAccess"], "None");
+        assert_eq!(detail["Remux"]["HasVerifiedSource"], false);
+        assert!(detail["MediaSources"].is_null());
+        assert!(catalog["MediaSources"].is_null() && catalog["Path"].is_null());
+        assert_eq!(
+            get(format!("{url}?IsMissing=false")).await["TotalRecordCount"],
+            1
+        );
+        assert_eq!(get(next.clone()).await["TotalRecordCount"], 0);
+        assert_eq!(get("/shows/nextup".into()).await["TotalRecordCount"], 0);
+        descriptor.remember_playable_video(
+            Some(user.id),
+            source.id,
+            &guard
+                .0
+                .store,
+        );
+        db::Settings::set_config(db, &api::ServerConfiguration::default())
+            .await
+            .unwrap();
+        let page = get(format!("{url}?isMissing=false&StartIndex=1&Limit=1")).await;
+        assert_eq!(page["TotalRecordCount"], 2);
+        for result in [page, get(next).await, get("/shows/nextup".into()).await] {
+            assert_eq!(result["Items"][0]["Name"], "Early", "{result}");
+            assert_eq!(result["Items"][0]["Remux"]["HasVerifiedSource"], true);
+            assert_eq!(result["Items"][0]["PlayAccess"], "Full");
+        }
+        assert_eq!(
+            get(format!("{url}?IsMissing=true")).await["TotalRecordCount"],
+            1
         );
     }
 

@@ -1791,6 +1791,10 @@ pub struct MediaFilter {
     /// within the past year are always hidden (theatrical-only, digital date unknown).
     /// Older items without a digital date fall back to `released_at`.
     pub digital_released_before: Option<NaiveDateTime>,
+    pub is_missing: Option<bool>,
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub verified_episodes: Vec<Uuid>,
     /// If set, only return items whose `released_at` is on or after this date.
     /// Used by /shows/upcoming to surface future-airing episodes.
     pub released_after: Option<NaiveDateTime>,
@@ -2043,6 +2047,9 @@ pub struct Media {
     pub played_percentage: Option<f64>,
     #[sqlx(skip)]
     pub sources: Option<Vec<Media>>,
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub has_verified_source: bool,
     /// The stream addons whose rows [`Media::streams`] may serve, in the
     /// user's priority order. Set by `AddonService::refresh_streams` (or from
     /// `AddonService::stream_scope`); `None` serves every addon's current rows.
@@ -5311,6 +5318,11 @@ impl Media {
             let mut result = FOR_YOU_POOLS
                 .scope(pools, Box::pin(Self::get_by_filter_inner(db, filter)))
                 .await?;
+            for item in &mut result.records {
+                item.has_verified_source = filter
+                    .verified_episodes
+                    .contains(&item.id);
+            }
             if let Some(user_id) = filter.user_id {
                 Box::pin(Self::name_recent_seed_rows(
                     db,
@@ -6226,6 +6238,9 @@ impl Media {
                         needs_parent_fallback,
                     );
                     qb.push(")");
+                    if needs_parent_fallback {
+                        push_verified_alternative(qb, &filter.verified_episodes);
+                    }
                     let may_hold_seasons = filter
                         .kind
                         .as_ref()
@@ -6241,6 +6256,10 @@ impl Media {
                     }
                     qb.push(")");
                 }
+            }
+
+            if let Some(missing) = filter.is_missing {
+                push_episode_availability(qb, missing, &filter.verified_episodes);
             }
 
             if let Some(after) = filter.released_after {
@@ -8519,7 +8538,12 @@ impl Media {
                             .clone()
                     })
                     .filter(|v| !v.is_empty()),
-                digital_released_before,
+                digital_released_before: digital_released_before
+                    .filter(|_| filter.is_missing != Some(true)),
+                is_missing: filter.is_missing,
+                verified_episodes: filter
+                    .verified_episodes
+                    .clone(),
                 sort_by: filter
                     .sort_by
                     .clone()
@@ -10575,6 +10599,49 @@ pub fn stremio_meta_episode(
     }
 
     Ok(episode)
+}
+
+fn push_verified_alternative(qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>, ids: &[Uuid]) {
+    if !ids.is_empty() {
+        qb.push(" OR media.id IN (");
+        let mut sep = qb.separated(", ");
+        for &id in ids {
+            sep.push_bind(id);
+        }
+        qb.push(")");
+    }
+}
+
+/// Catalog episodes normally resolve streams on demand. Only a known future
+/// release needs positive evidence. Apply this before counting and paging.
+fn push_episode_availability(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    missing: bool,
+    verified: &[Uuid],
+) {
+    qb.push(if missing { " AND NOT (" } else { " AND (" });
+    qb.push("media.kind != 'episode' OR COALESCE(media.released_at, media.digital_released_at) IS NULL \
+             OR COALESCE(media.released_at, media.digital_released_at) <= ")
+        .push_bind(Utc::now().naive_utc());
+    push_verified_alternative(qb, verified);
+    qb.push(")");
+}
+
+pub(crate) fn push_next_episode_filter(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    threshold: Option<NaiveDateTime>,
+    verified: &[Uuid],
+) {
+    // Next Up never inherits a positive library buffer. A stale digital date
+    // must not override a newer premiere from an episode metadata refresh.
+    if let Some(t) = threshold {
+        qb.push(" AND ((1=1");
+        push_release_date_filter(qb, "media", t.min(Utc::now().naive_utc()), true);
+        qb.push(")");
+        push_verified_alternative(qb, verified);
+        qb.push(")");
+    }
+    push_episode_availability(qb, false, verified);
 }
 
 /// Push the release-date WHERE condition onto a query builder, binding `threshold`.

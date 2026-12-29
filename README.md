@@ -77,6 +77,12 @@ services:
       - /remux/data:/data
 ```
 
+### Episode availability
+
+`IsMissing=false` and Next Up exclude unaired episodes unless Remux has evidence of a source for that viewer. `IsMissing=true` lists those missing episodes as virtual, without playable versions. Episode lists use the provider’s premiere date, falling back to the digital date when absent.
+
+`Remux.HasVerifiedSource` is positive evidence, not a playback guarantee: a matching nonempty indexed local or WebDAV file, or a successful video probe for the same viewer, release and HTTP URL within the 10-second playback cache. Episode lists don’t query providers to fill this field. `false` doesn’t rule out on-demand playback once an episode airs.
+
 ### Playback source preloading
 
 Unaired episodes with no playable source return a playback error instead of a placeholder video. If automatic playback can't open a movie or episode at the preferred resolution, it can try a lower-resolution HTTP copy marked ready within the existing retry limit. Explicit version choices keep their resolution.

@@ -1840,6 +1840,10 @@ pub struct SpecialViewOptionDto {
 #[serde(rename_all(serialize = "PascalCase"))]
 #[skip_serializing_none]
 pub struct GetItemsQuery {
+    pub is_missing: Option<bool>,
+    /// Server-only, scoped to this request's viewer. Never accept evidence from clients.
+    #[serde(skip)]
+    pub verified_episodes: Vec<Uuid>,
     pub user_id: Option<Uuid>,
     pub max_official_rating: Option<String>,
     #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
@@ -5473,6 +5477,8 @@ pub struct CollectionImageConfig {
 
 #[dto]
 pub struct RemuxInfo {
+    /// Episode only. False means no current positive evidence, not a failed playback.
+    pub has_verified_source: Option<bool>,
     pub collection_kind: Option<RemuxCollectionKind>,
     /// `None` for a kind this build doesn't know, so one new kind of library
     /// from a newer server doesn't fail a client's whole list.
@@ -9977,6 +9983,8 @@ impl From<SeasonsQuery> for GetItemsQuery {
 #[serde(rename_all(serialize = "PascalCase"))]
 pub struct EpisodesQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_missing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<Uuid>,
     #[serde(
         default,
@@ -10033,6 +10041,7 @@ pub struct EpisodesQuery {
 impl From<EpisodesQuery> for GetItemsQuery {
     fn from(q: EpisodesQuery) -> Self {
         Self {
+            is_missing: q.is_missing,
             user_id: q.user_id,
             fields: q.fields,
             season: q.season,

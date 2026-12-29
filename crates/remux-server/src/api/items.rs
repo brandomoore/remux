@@ -631,6 +631,16 @@ async fn query_items(
             .db,
     )
     .await;
+    if q.is_missing
+        .is_some()
+        || q.include_item_types
+            .as_ref()
+            .is_some_and(|kinds| kinds.contains(&api::MediaType::Episode))
+    {
+        q.verified_episodes =
+            super::shows::verified_episodes(&state, user, &server_config, (&q).into())
+                .await?;
+    }
     let _show_ungrouped = server_config
         .stream_groups_show_ungrouped
         .unwrap_or(true);
@@ -1465,7 +1475,11 @@ async fn query_items(
 
     // handle details request
     if let Some(ids) = &q.ids {
-        if ids.len() == 1 && !q.strict_item_filters {
+        if ids.len() == 1
+            && !q.strict_item_filters
+            && q.is_missing
+                .is_none()
+        {
             let media = item_for_user(
                 state,
                 user,
@@ -3359,6 +3373,16 @@ pub async fn item_for_user(
             [&media],
         )
         .await;
+    if media.kind == db::MediaKind::Episode {
+        media.has_verified_source = super::shows::verified_episodes(
+            &state,
+            user,
+            &server_config,
+            super::shows::EpisodeScope::Episodes(&[media.id]),
+        )
+        .await?
+        .contains(&media.id);
+    }
     let mut base_item = api::db_media_to_item(media.clone(), false, &translations);
 
     if needs_streams {
@@ -3381,6 +3405,7 @@ pub async fn item_for_user(
     // source instead of the transient two-stub list from db_media_to_item
     // (whose second entry is an empty placeholder with no real streams).
     if needs_streams
+        && base_item.location_type != api::LocationType::Virtual
         && matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode)
         && media
             .sources

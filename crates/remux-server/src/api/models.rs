@@ -1074,6 +1074,8 @@ fn db_media_to_item_inner(
                 }),
         ),
         remux: Some(RemuxInfo {
+            has_verified_source: (media.kind == db::MediaKind::Episode)
+                .then_some(media.has_verified_source),
             watchlist: Some(
                 media
                     .user_state
@@ -1299,12 +1301,14 @@ fn db_media_to_item_inner(
     }
     item.external_urls = external_urls;
 
-    // several dlients require at least one stream. `Stream` is here because
-    // Android TV refetches an item by MediaSource id when a version is picked
-    // and reads `MediaSources` off that response without a PlaybackInfo call.
-    // A trailer plays its own URL, like a stream, and a recording or an intro its
-    // file. Wholphin skips an intro without a source.
-    if !hide_sources
+    // Clients expect stub versions for on-demand titles, but an unaired
+    // episode needs real evidence before even a stub can be advertised.
+    if super::playback::is_unaired_episode(&media) && !media.has_verified_source {
+        item.location_type = LocationType::Virtual;
+        item.is_place_holder = Some(true);
+        item.play_access = Some("None".into());
+        item.path = None;
+    } else if !hide_sources
         && (media.kind == db::MediaKind::Movie
             || media.kind == db::MediaKind::Episode
             || media.kind == db::MediaKind::Track

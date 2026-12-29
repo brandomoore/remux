@@ -1499,7 +1499,7 @@ async fn items_playbackinfo_inner(
 
 static NO_STREAMS_VIDEO: &[u8] = include_bytes!("../../assets/no-streams.mp4");
 
-fn is_unaired_episode(item: &db::Media) -> bool {
+pub(super) fn is_unaired_episode(item: &db::Media) -> bool {
     item.kind == db::MediaKind::Episode
         && item
             .released_at

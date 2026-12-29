@@ -207,6 +207,16 @@ impl Default for StreamDescriptor {
     }
 }
 
+// Index only successful video probes, not URL prefixes, and keep no URLs.
+// The viewer's store must still confirm the exact current stream URL.
+static VERIFIED_VIDEOS: std::sync::LazyLock<moka::sync::Cache<(Uuid, Uuid), String>> =
+    std::sync::LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(1024)
+            .time_to_live(StreamDescriptor::AVAILABILITY_TTL)
+            .build()
+    });
+
 impl StreamDescriptor {
     /// True only for a genuine on-disk file — reading it costs nothing beyond
     /// local disk I/O. Every other variant (`Http`/`Rtsp`/`Torrent`/`Opendal`)
@@ -364,13 +374,41 @@ impl StreamDescriptor {
 
     const AVAILABILITY_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
+    pub(crate) fn recently_probed_streams(viewer: Uuid) -> Vec<Uuid> {
+        VERIFIED_VIDEOS
+            .iter()
+            .filter_map(|(key, _)| (key.0 == viewer).then_some(key.1))
+            .collect()
+    }
+
+    /// Read only: a catalog listing must not start HTTP requests.
+    pub(crate) fn recently_playable(
+        &self,
+        viewer: Uuid,
+        stream: Uuid,
+        store: &remux_utils::Store,
+    ) -> bool {
+        self.availability_key(Some(viewer), stream)
+            .is_some_and(|key| {
+                VERIFIED_VIDEOS
+                    .get(&(viewer, stream))
+                    .as_ref()
+                    == Some(&key)
+                    && store
+                        .get::<()>(key)
+                        .is_some()
+            })
+    }
+
     pub(crate) fn remember_playable_video(
         &self,
         viewer: Option<Uuid>,
         stream: Uuid,
         store: &remux_utils::Store,
     ) {
-        if let Some(key) = self.availability_key(viewer, stream) {
+        if let (Some(user), Some(key)) = (viewer, self.availability_key(viewer, stream))
+        {
+            VERIFIED_VIDEOS.insert((user, stream), key.clone());
             store.save(key, (), Self::AVAILABILITY_TTL);
         }
     }
